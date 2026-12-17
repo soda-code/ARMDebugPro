@@ -1,0 +1,273 @@
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using ArmDebugPro.Core.Gateway;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace ArmDebugPro.Desktop;
+
+internal sealed class MainForm : Form
+{
+    private readonly Task<AppServices> _servicesTask;
+    private readonly WebView2 _webView;
+    private AppServices? _services;
+
+    private const int WM_NCCALCSIZE = 0x0083;
+    private const int WM_NCLBUTTONDOWN = 0x00A1;
+    private const int HT_CAPTION = 0x0002;
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWCP_ROUND = 2;
+
+    /// <summary>窗口四角圆角半径（DIP，按屏幕 DPI 缩放后使用）。</summary>
+    private const int CornerRadiusDip = 10;
+
+    /// <summary>Win11 原生 DWM 圆角是否可用；不可用时退回窗口区域裁切。</summary>
+    private bool _nativeRounding;
+
+    private int _regionWidth = -1;
+    private int _regionHeight = -1;
+
+    /// <summary>对外展示的版本号，取自 csproj 的 InformationalVersion（V1.0.03.R），避免多处硬编码。</summary>
+    internal static string AppVersion { get; } =
+        typeof(MainForm).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? "V1.0.03.R";
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int widthEllipse, int heightEllipse);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    public MainForm(Task<AppServices> servicesTask)
+    {
+        _servicesTask = servicesTask;
+
+        // 冷启动防闪烁：构造函数早期设置 #F1F5F9 工作区底色与无缩放模式
+        Text = "ARMDebugPro " + AppVersion;
+        AutoScaleMode = AutoScaleMode.None;
+        BackColor = ColorTranslator.FromHtml("#F1F5F9");
+        MinimumSize = new Size(1080, 680);
+
+        var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
+        Size = new Size(Math.Min(1440, wa.Width - 80), Math.Min(900, wa.Height - 80));
+        StartPosition = FormStartPosition.CenterScreen;
+        FormBorderStyle = FormBorderStyle.Sizable;
+
+        _webView = new WebView2
+        {
+            Dock = DockStyle.Fill,
+            DefaultBackgroundColor = ColorTranslator.FromHtml("#F1F5F9")
+        };
+        Controls.Add(_webView);
+
+        Load += async (_, _) => await InitializeWebViewAsync();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        StartupTrace.Mark("window-visible");
+        // Win11：交给 DWM 原生圆角（带抗锯齿）；Win10 及 DWM 不可用时用窗口区域裁切出四角圆角
+        _nativeRounding = TryEnableNativeRounding(Handle);
+        if (!_nativeRounding) ApplyRoundedRegion();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (!_nativeRounding) ApplyRoundedRegion();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        _regionWidth = _regionHeight = -1;
+        if (!_nativeRounding) ApplyRoundedRegion();
+    }
+
+    private static bool TryEnableNativeRounding(IntPtr hwnd)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
+        int pref = DWMWCP_ROUND;
+        return DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int)) == 0;
+    }
+
+    /// <summary>
+    /// 用圆角区域裁切窗口四角：WebView2 作为子窗口被父窗口区域一并裁切，
+    /// 圆角外露出桌面背景。最大化时恢复矩形区域，避免屏幕角落出现缺口。
+    /// </summary>
+    private void ApplyRoundedRegion()
+    {
+        if (!IsHandleCreated) return;
+
+        if (WindowState == FormWindowState.Maximized)
+        {
+            if (_regionWidth >= 0 || _regionHeight >= 0)
+            {
+                SetWindowRgn(Handle, IntPtr.Zero, true);
+                _regionWidth = _regionHeight = -1;
+            }
+            return;
+        }
+
+        int width = Width;
+        int height = Height;
+        if (width <= 0 || height <= 0) return;
+        if (width == _regionWidth && height == _regionHeight) return;
+
+        int radius = Math.Max(2, (int)Math.Round(CornerRadiusDip * DeviceDpi / 96.0));
+        // 区域尺寸取窗口尺寸 +1，避免右/下边缘最后一行像素被裁掉
+        IntPtr region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+        if (region == IntPtr.Zero) return;
+        // 成功后区域所有权归系统，后续替换由系统负责释放
+        if (SetWindowRgn(Handle, region, true) != 0)
+        {
+            _regionWidth = width;
+            _regionHeight = height;
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
+        {
+            // 去除原生标题栏，保留 WS_THICKFRAME 缩放与 Win11 Snap Layouts
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    private async Task InitializeWebViewAsync()
+    {
+        try
+        {
+            // 三条重活并行：界面资源写盘、Chromium 环境创建、后台服务（J-Link DLL + 网关）构建
+            var webDirTask = Task.Run(WebAssets.ExtractToVersionedFolder);
+            var env = await CoreWebView2Environment.CreateAsync(
+                userDataFolder: Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ARMDebugPro", "webview2-data"));
+            StartupTrace.Mark("webview2-env-ready");
+
+            await _webView.EnsureCoreWebView2Async(env);
+            StartupTrace.Mark("webview2-core-ready");
+            _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+            _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+            // 关闭 Chromium 自动填充，避免历史输入（如变量名）被回填进调试工具的搜索框
+            _webView.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
+            _webView.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
+            _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                KestrelGatewayHost.LocalUiHost, await webDirTask, CoreWebView2HostResourceAccessKind.Allow);
+            StartupTrace.Mark("assets-extracted");
+
+            _webView.CoreWebView2.NavigationCompleted += (_, _) => StartupTrace.Mark("navigation-completed");
+            _webView.CoreWebView2.WebMessageReceived += HandleWebMessage;
+
+            // 网关通常在这之前已就绪（后台线程与 Chromium 启动并行），此处等待成本接近于零
+            _services = await _servicesTask;
+            await _services.Gateway.StartAsync();
+            StartupTrace.Mark("gateway-started");
+
+            _webView.Source = new Uri($"{KestrelGatewayHost.LocalUiOrigin}/index.html?port={_services.Gateway.Port}");
+            StartupTrace.Mark("navigation-requested");
+        }
+        catch (WebView2RuntimeNotFoundException)
+        {
+            var res = MessageBox.Show(
+                "未检测到 Microsoft Edge WebView2 运行时。\r\n点击「确定」打开微软官方下载页面安装后重试。",
+                "ARMDebugPro 缺少运行时",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Warning);
+            if (res == DialogResult.OK)
+            {
+                Process.Start(new ProcessStartInfo("https://developer.microsoft.com/microsoft-edge/webview2/") { UseShellExecute = true });
+            }
+            Close();
+        }
+    }
+
+    private void HandleWebMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        try
+        {
+            var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            var type = doc.RootElement.GetProperty("type").GetString();
+            var reqId = doc.RootElement.TryGetProperty("reqId", out var r) ? r.GetString() : null;
+
+            switch (type)
+            {
+                case "win.minimize":
+                    WindowState = FormWindowState.Minimized;
+                    break;
+                case "win.toggleMaximize":
+                    WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                    break;
+                case "win.close":
+                    Close();
+                    break;
+                case "win.drag":
+                    ReleaseCapture();
+                    SendMessage(Handle, WM_NCLBUTTONDOWN, (IntPtr)HT_CAPTION, IntPtr.Zero);
+                    break;
+                case "dialog.selectFolder":
+                {
+                    using var dlg = new FolderBrowserDialog { Description = "选择 SEGGER J-Link DLL 安装目录" };
+                    var selected = dlg.ShowDialog(this) == DialogResult.OK ? dlg.SelectedPath : null;
+                    PostReply(reqId, new { path = selected });
+                    break;
+                }
+                case "dialog.selectFile":
+                {
+                    var filter = doc.RootElement.TryGetProperty("filter", out var f) ? f.GetString() : "All Files|*.*";
+                    using var dlg = new OpenFileDialog { Filter = filter ?? "All Files|*.*" };
+                    var selected = dlg.ShowDialog(this) == DialogResult.OK ? dlg.FileName : null;
+                    PostReply(reqId, new { path = selected });
+                    break;
+                }
+            }
+        }
+        catch { /* ignore malformed web messages */ }
+    }
+
+    private void PostReply(string? reqId, object payload)
+    {
+        if (string.IsNullOrEmpty(reqId)) return;
+        var json = JsonSerializer.Serialize(new { type = "bridge.reply", reqId, payload });
+        _webView.CoreWebView2?.PostWebMessageAsJson(json);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            var services = _services;
+            _services = null;
+            if (services is not null)
+            {
+                services.Dispose();
+            }
+            else if (_servicesTask.IsCompletedSuccessfully)
+            {
+                // 界面初始化未走完就关窗时，服务可能已在后台构建完成，关闭也要释放探针线程与网关
+                _servicesTask.Result.Dispose();
+            }
+            else
+            {
+                _servicesTask.ContinueWith(
+                    t => { if (t.Status == TaskStatus.RanToCompletion) t.Result.Dispose(); },
+                    TaskScheduler.Default);
+            }
+        }
+        base.Dispose(disposing);
+    }
+}

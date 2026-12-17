@@ -1,0 +1,35 @@
+# ---- 构建产物 ----
+bin/
+obj/
+dist/
+dist-nocompress/
+*.pdb
+*.cache
+
+# ---- 打包产物 ----
+*.zip
+*.7z
+*.tar.gz
+
+# ---- IDE / 工具 ----
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.DotSettings.user
+
+# ---- 本地运行数据（网关会话、工程快照、日志）----
+session.json
+*.log
+last-session.armproj
+
+# ---- 系统与临时文件 ----
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.orig
+
+# ---- 手册/文档体积大，不入库 ----
+*.pdf

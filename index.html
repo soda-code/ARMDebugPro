@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARMDebugPro V1.0.01.R</title>
+  <link rel="stylesheet" href="assets/theme.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Single-Row Merged 40px Top Header Bar -->
+    <header class="topbar" id="topbar">
+      <div class="topbar-left">
+        <button class="pill" id="btnToggleSidebar" title="折叠/展开导航栏 (Ctrl+B)" style="padding:0 8px;">≡</button>
+        <span class="brand-badge" title="ARMDebugPro V1.0.01.R · ARM 调试上位机">AD</span>
+        <span class="v-sep"></span>
+      </div>
+
+      <div class="topbar-mid">
+        <span class="pill" id="devicePill" title="当前连接的目标器件" style="cursor:default;">
+          <span class="dot" id="dotDevicePill"></span>
+          <span class="mono" id="lblConnectedDevice">未连接</span>
+        </span>
+        <button class="pill" id="btnProbePill" title="J-Link 探针配置、芯片选型与硬件复位">
+          <span>🔌</span><span id="lblProbeSummary">检测探针中…</span><span>▾</span>
+        </button>
+        <div class="pill-split" id="coreSplitGroup">
+          <button id="btnCoreAction" title="停止/运行目标内核">
+            <span class="dot ok" id="dotCoreState"></span>
+            <span id="lblCoreAction">⏹ 停止</span>
+          </button>
+          <button class="split-caret" id="btnCoreMenu" title="更多内核控制">▾</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="pill" id="btnCmdPalette" title="打开全局命令面板 (Ctrl+K)">
+          <span>🔍</span><span class="kbd">Ctrl K</span>
+        </button>
+        <span class="mono tnum" id="lblClock" style="font-size:12px;color:var(--text-2);min-width:62px;text-align:right;">00:00:00</span>
+        <div class="win-ctrls">
+          <button class="win-btn" id="btnWinMin" title="最小化">─</button>
+          <button class="win-btn" id="btnWinMax" title="最大化/还原">□</button>
+          <button class="win-btn close" id="btnWinClose" title="关闭">✕</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Body: Collapsible 3-Group Sidebar + Strict Single Card Workspace -->
+    <div class="shell-body">
+      <aside class="sidebar" id="sidebar">
+        <div>
+          <div class="nav-group">
+            <button class="navi active" data-page="rtt" title="终端日志 · Alt+1">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>
+              <span class="nav-label">终端日志</span>
+              <span class="dot ok" id="badgeRtt"></span>
+            </button>
+            <button class="navi" data-page="watch" title="变量波形 · Alt+2">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+              <span class="nav-label">变量波形</span>
+              <span class="nav-badge" id="badgeWatch">3</span>
+            </button>
+            <button class="navi" data-page="svd" title="外设寄存 · Alt+3">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
+              <span class="nav-label">外设寄存</span>
+              <span class="nav-badge" id="badgeSvd">3</span>
+            </button>
+          </div>
+          <div class="nav-divider"></div>
+          <div class="nav-group">
+            <button class="navi" data-page="memory" title="内存查看 · Alt+4">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+              <span class="nav-label">内存查看</span>
+            </button>
+            <button class="navi" data-page="flash" title="程序下载 · Alt+5">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
+              <span class="nav-label">程序下载</span>
+            </button>
+            <button class="navi" data-page="net" title="网络 lwIP · Alt+6">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3.2 3.6 3.2 14.4 0 18M12 3c-3.2 3.6-3.2 14.4 0 18"/></svg>
+              <span class="nav-label">网络 lwIP</span>
+              <span class="dot" id="badgeNet"></span>
+            </button>
+          </div>
+        </div>
+        <div>
+          <div class="nav-divider"></div>
+          <div class="nav-group">
+            <button class="navi" data-page="diag" title="故障诊断 · Alt+7">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span class="nav-label">故障诊断</span>
+            </button>
+            <button class="navi" data-page="settings" title="全局设置 · Alt+8">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span class="nav-label">全局设置</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Single White Rounded Card Workspace -->
+      <main class="workspace">
+        <section class="main-card" id="mainCard"></section>
+      </main>
+    </div>
+  </div>
+
+  <div id="popoverHost"></div>
+  <div id="modalHost"></div>
+  <div id="toast"></div>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+root = true
+
+[*.cs]
+# 死代码防线：未使用的私有成员 / 未读字段 / 未使用参数 / 多余 using 一律给出告警
+dotnet_diagnostic.IDE0005.severity = warning
+dotnet_diagnostic.IDE0051.severity = warning
+dotnet_diagnostic.IDE0052.severity = warning
+dotnet_diagnostic.IDE0060.severity = warning
+dotnet_diagnostic.CS0169.severity = warning
+dotnet_diagnostic.CS0414.severity = warning
+dotnet_diagnostic.CS0649.severity = warning

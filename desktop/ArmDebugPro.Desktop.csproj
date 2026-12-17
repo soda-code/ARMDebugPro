@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ARMDebugPro</AssemblyName>
+    <RootNamespace>ArmDebugPro.Desktop</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <!-- 版本号：CLR 版本必须数字形式（1.0.3），对外展示用 V1.0.03.R -->
+    <Version>1.0.3</Version>
+    <AssemblyVersion>1.0.3.0</AssemblyVersion>
+    <FileVersion>1.0.3.0</FileVersion>
+    <InformationalVersion>V1.0.03.R</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceLink>false</EnableSourceLink>
+    <Product>ARMDebugPro 上位机</Product>
+    <Company>ARMDebugPro</Company>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+
+    <!-- 单文件自包含交付：拷贝即用，无需目标机安装 .NET 运行时 -->
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <DebugType>none</DebugType>
+    <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
+    <NoWarn>$(NoWarn);MSB3277</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+    <ProjectReference Include="..\core\ArmDebugPro.Core.csproj" />
+  </ItemGroup>
+
+  <!-- 界面资源直接内嵌进 exe，运行时释放到 %LOCALAPPDATA%\ARMDebugPro\web\<BuildHash> -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\index.html" LogicalName="web/index.html" />
+    <EmbeddedResource Include="..\assets\theme.css" LogicalName="web/assets/theme.css" />
+    <EmbeddedResource Include="..\assets\app.js" LogicalName="web/assets/app.js" />
+    <EmbeddedResource Include="..\assets\data.js" LogicalName="web/assets/data.js" />
+  </ItemGroup>
+</Project>
