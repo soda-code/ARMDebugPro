@@ -41,6 +41,10 @@ public interface IProbeBackend
     (bool Ok, IReadOnlyList<CoreRegister> Registers, string? Error) GetCoreRegisters(int coreIndex = 0);
     /// <summary>写单个 ARM 内核寄存器（R0-R15 / xPSR / MSP / PSP），要求目标已 Halt。</summary>
     (bool Ok, string? Error) WriteCoreRegister(int registerIndex, uint value, int coreIndex = 0);
+    /// <summary>调用 J-Link 原生文件下载（自动擦除并编程，支持 .hex/.bin 等；address 仅 .bin 使用）。</summary>
+    (bool Ok, string? Error) DownloadFile(string filePath, uint address = 0);
+    /// <summary>调用 J-Link 原片擦除（仅片内 Flash）。</summary>
+    (bool Ok, string? Error) EraseChip();
 }
 
 /// <summary>
@@ -80,6 +84,10 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     private delegate void WriteRegFn(int registerIndex, uint value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int GetNumDevicesFn();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int DownloadFileFn(IntPtr filePath, uint address);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int EraseChipFn();
 
     private readonly object _sync = new();
     private readonly ParameterStore _params;
@@ -106,6 +114,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     private WriteMemFn? _writeMem;
     private ReadRegFn? _readReg;
     private WriteRegFn? _writeReg;
+    private DownloadFileFn? _downloadFile;
+    private EraseChipFn? _eraseChip;
 
     private long _readCount;
     private long _readCountInWindow;
@@ -234,6 +244,9 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                 if (rawRead is not null) _readReg = idx => IsCoreHalted() ? rawRead(idx) : 0u;
                 // 写寄存器同样只在暂停态放行：运行中写会让 J-Link 弹出原生模态框并卡死界面
                 _writeReg = Bind<WriteRegFn>(handle, "JLINKARM_WriteReg");
+                // J-Link 原生下载/擦除接口：由 SEGGER DLL 按当前 device 选择 Flash 算法
+                _downloadFile = Bind<DownloadFileFn>(handle, "JLINK_DownloadFile");
+                _eraseChip = Bind<EraseChipFn>(handle, "JLINK_EraseChip");
                 return (true, $"✓ 已加载 {Path.GetFileName(path)}");
             }
             catch
@@ -663,6 +676,67 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         {
             lock (_sync) { SafeClose(); }
             return (false, $"ARM_REG_WRITE_FAILED: {ex.Message}");
+        }
+    }
+
+    public (bool Ok, string? Error) DownloadFile(string filePath, uint address = 0)
+    {
+        if (_state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
+            return (false, "TARGET_DISCONNECTED");
+        if (_downloadFile is null)
+            return (false, "DOWNLOAD_FILE_UNSUPPORTED: 当前 J-Link DLL 未导出 JLINK_DownloadFile");
+        if (!File.Exists(filePath))
+            return (false, $"FILE_NOT_FOUND: {filePath}");
+
+        lock (_sync)
+        {
+            try
+            {
+                // 下载前先暂停内核，避免运行中的 CPU 干扰 Flash 编程
+                _halt?.Invoke();
+                _state = ProbeLifecycleState.ConnectedHalted;
+                IntPtr p = Marshal.StringToHGlobalAnsi(filePath);
+                try
+                {
+                    int rc = _downloadFile(p, address);
+                    if (rc < 0)
+                        return (false, $"JLINK_DOWNLOAD_FAILED: J-Link 返回 {rc}（请确认 device 配置与 Flash 算法是否支持目标地址）");
+                    return (true, null);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(p);
+                }
+            }
+            catch (Exception ex)
+            {
+                return (false, $"JLINK_DOWNLOAD_FAILED: {ex.Message}");
+            }
+        }
+    }
+
+    public (bool Ok, string? Error) EraseChip()
+    {
+        if (_state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
+            return (false, "TARGET_DISCONNECTED");
+        if (_eraseChip is null)
+            return (false, "ERASE_CHIP_UNSUPPORTED: 当前 J-Link DLL 未导出 JLINK_EraseChip");
+
+        lock (_sync)
+        {
+            try
+            {
+                _halt?.Invoke();
+                _state = ProbeLifecycleState.ConnectedHalted;
+                int rc = _eraseChip();
+                if (rc < 0)
+                    return (false, $"JLINK_ERASE_FAILED: J-Link 返回 {rc}");
+                return (true, null);
+            }
+            catch (Exception ex)
+            {
+                return (false, $"JLINK_ERASE_FAILED: {ex.Message}");
+            }
         }
     }
 

@@ -211,12 +211,35 @@ table.grid tbody td {
 table.grid tbody tr:nth-child(even) { background: #FAFBFD; }
 table.grid tbody tr:hover { background: var(--primary-soft); }
 table.grid tbody tr.selected { background: var(--row-selected); color: var(--row-selected-text); }
+
+/* 可拖动列宽：表头右缘拖拽手柄 */
+table.grid thead th .col-resizer {
+  position: absolute; top: 0; right: 0; width: 6px; height: 100%;
+  cursor: col-resize; z-index: 3; touch-action: none;
+}
+table.grid thead th .col-resizer::after {
+  content: ""; position: absolute; top: 20%; right: 3px; width: 2px; height: 60%;
+  border-radius: 2px; background: transparent; transition: background .15s;
+}
+table.grid thead th:hover .col-resizer::after,
+table.grid thead th .col-resizer.dragging::after { background: var(--primary); }
+table.grid thead th .col-resizer.dragging { background: var(--primary-soft); }
 table.grid tbody tr.row-active > td { background: var(--primary-soft); box-shadow: inset 2px 0 0 var(--primary); }
 
 /* Dense grid: 内核寄存器等单行短内容表格（压缩行距） */
 table.grid.dense thead th { padding: 5px 10px; }
 table.grid.dense tbody td { padding: 2px 10px; line-height: 1.3; }
 table.grid.dense tbody td .btn { height: 22px; padding: 0 7px; font-size: 11.5px; }
+
+/* Compact grid: 变量/符号表格，缩小字号与内边距；超长路径、类型自动换行 */
+table.grid.compact { font-size: 11.5px; }
+table.grid.compact thead th { padding: 5px 6px; white-space: normal; line-height: 1.25; }
+table.grid.compact tbody td {
+  padding: 4px 6px; line-height: 1.35;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
+table.grid.compact tbody td .tag { font-size: 10px; padding: 0 5px; }
+table.grid.compact tbody td .btn { height: 20px; padding: 0 5px; font-size: 11px; }
 
 /* Tags & Badges (--r-1: 4px) */
 .tag {
@@ -300,3 +323,44 @@ table.grid.dense tbody td .btn { height: 22px; padding: 0 7px; font-size: 11.5px
   opacity: 0; pointer-events: none; transition: opacity .18s;
 }
 #toast.show { opacity: 1; }
+
+/* 全局紧凑密度：整体再缩小约一档，保持可读性 */
+html, body { font-size: 11px; }
+.topbar { height: 32px; min-height: 32px; padding-left: 5px; gap: 5px; }
+.win-ctrls { height: 32px; }
+.win-btn { width: 32px; height: 32px; font-size: 11px; }
+.brand-badge { width: 18px; height: 18px; font-size: 9.5px; }
+.pill, .pill-split { height: 24px; }
+.pill { font-size: 11.5px; padding: 0 8px; }
+.pill-split button { font-size: 11.5px; padding: 0 7px; }
+.sidebar { width: 156px; min-width: 156px; padding: 5px 4px; }
+.sidebar.collapsed { width: 48px; min-width: 48px; }
+.navi { height: 28px; padding: 0 7px; gap: 7px; font-size: 11.5px; }
+.navi svg { width: 14px; height: 14px; }
+.navi .nav-badge { font-size: 10px; padding: 0 4px; }
+.nav-divider { margin: 5px 3px; }
+.workspace { padding: 5px; }
+.card-toolbar { height: 32px; min-height: 32px; padding: 0 7px; gap: 5px; }
+.ctl, .btn, .input, .ctl-search { height: 24px; font-size: 11.5px; padding: 0 7px; }
+.tele-pill { height: 22px; min-width: 108px; font-size: 11px; padding: 0 8px; }
+.card-footer { height: 22px; min-height: 22px; font-size: 10.5px; padding: 0 8px; }
+table.grid.compact { font-size: 10.5px; }
+table.grid.compact thead th { padding: 3px 4px; }
+table.grid.compact tbody td { padding: 2px 4px; }
+table.grid.compact tbody td .btn { height: 17px; padding: 0 4px; font-size: 10px; }
+table.grid.compact tbody td .tag { font-size: 9px; padding: 0 4px; }
+.rtt-sendbar { height: 32px; min-height: 32px; }
+.section-block { padding: 8px 10px; }
+.section-title { font-size: 12px; margin-bottom: 7px; }
+.form-label { font-size: 11.5px; }
+#toast { font-size: 11.5px; padding: 6px 12px; }
+
+/* 窗口变窄时工具栏自动换行，避免控件被横向裁切 */
+.card-toolbar {
+  height: auto; min-height: 32px;
+  flex-wrap: wrap; align-content: center;
+  padding: 4px 7px; row-gap: 4px;
+}
+.card-toolbar > * { flex: 0 0 auto; max-width: 100%; }
+.card-toolbar .toolbar-spacer { flex: 1 1 16px; min-width: 0; }
+

@@ -142,6 +142,11 @@ public sealed class BuildArtifactParserEngine : IDisposable
                 }
             }
 
+            // 合并 .map 后可能又带回 code 函数符号，这里统一清理，保证变量解析结果不含 code 类型
+            int beforeCodeFilter = symbols.Count;
+            symbols.RemoveAll(s => IsCodeType(s.TypeName));
+            if (symbols.Count != beforeCodeFilter) summary = summary with { SymbolCount = symbols.Count };
+
             _summaries[coreIndex] = summary;
             if (symbols.Count > 0) _symbolsByCore[coreIndex] = symbols;
 
@@ -178,6 +183,7 @@ public sealed class BuildArtifactParserEngine : IDisposable
         ulong flashBytes = 0, ramBytes = 0;
         ulong? rttAddr = null;
         string dwarfVersion = "None (Symtab Only)";
+        int typeCount = 0;
 
         if (!is64)
         {
@@ -274,10 +280,81 @@ public sealed class BuildArtifactParserEngine : IDisposable
             }
         }
 
+        // DWARF 类型树：为结构体/联合体成员展开提供类型名、成员偏移、位域与绝对地址
+        try
+        {
+            if (DwarfDebugInfoParser.HasDebugInfo(data, is64, isLe))
+            {
+                var dwarf = new DwarfDebugInfoParser(data, is64, isLe).Parse();
+                if (dwarf.TypeCount > 0 || dwarf.Variables.Count > 0)
+                {
+                    dwarfVersion = dwarf.Version;
+                    typeCount = dwarf.TypeCount;
+                    rttAddr = ApplyDwarfInfo(symbols, dwarf, Path.GetFileName(path)) ?? rttAddr;
+                }
+            }
+        }
+        catch
+        {
+            // DWARF 结构异常时退回仅 symtab 符号，不影响镜像加载
+        }
+
+        // code 类型（函数/代码标签，以及 code * 等函数指针别名）不是可监控变量，不进入变量解析结果
+        symbols.RemoveAll(s => IsCodeType(s.TypeName));
+
         var summary = new ArtifactSummary(
             path, is64 ? "ELF64" : "ELF32", "ARM-ELF Toolchain", arch, endian, dwarfVersion,
-            sha, rttAddr, symbols.Count, 0, flashBytes, ramBytes, false, DateTimeOffset.UtcNow, segments);
+            sha, rttAddr, symbols.Count, typeCount, flashBytes, ramBytes, false, DateTimeOffset.UtcNow, segments);
         return (summary, symbols);
+    }
+
+    // 判断是否为代码类型：code / code * / code[] 等，避免混入变量解析结果
+    private static bool IsCodeType(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName)) return false;
+        var t = typeName.Trim();
+        if (!t.StartsWith("code", StringComparison.OrdinalIgnoreCase)) return false;
+        if (t.Length == 4) return true;
+        char c = t[4];
+        return c == ' ' || c == '*' || c == '[' || c == '&';
+    }
+
+    // 把 DWARF 类型树合并进符号表：同名符号补齐类型/尺寸/成员，缺失的 DWARF 变量单独补入
+    private static ulong? ApplyDwarfInfo(
+        List<ArtifactSymbol> symbols, DwarfDebugInfoParser.ParseResult dwarf, string sourceFile)
+    {
+        ulong? rtt = null;
+        var byName = new Dictionary<string, DwarfDebugInfoParser.VariableInfo>(StringComparer.Ordinal);
+        foreach (var v in dwarf.Variables) byName.TryAdd(v.Name, v);
+
+        var present = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < symbols.Count; i++)
+        {
+            var s = symbols[i];
+            present.Add(s.Name);
+            if (IsCodeType(s.TypeName)) continue;
+            if (!byName.TryGetValue(s.Name, out var vi) || vi.Address == 0) continue;
+
+            symbols[i] = s with
+            {
+                Address = s.Address != 0 ? s.Address : vi.Address,
+                Size = vi.ByteSize > 0 ? vi.ByteSize : s.Size,
+                TypeName = string.IsNullOrEmpty(vi.TypeName) ? s.TypeName : vi.TypeName,
+                IsComposite = vi.IsComposite,
+                Children = vi.Fields.Count > 0 ? vi.Fields : null
+            };
+            if (s.Name == "_SEGGER_RTT") rtt = vi.Address;
+        }
+
+        foreach (var v in byName.Values)
+        {
+            if (v.Address == 0 || present.Contains(v.Name)) continue;
+            symbols.Add(new ArtifactSymbol(
+                v.Name, "DWARF", v.Address, v.ByteSize > 0 ? v.ByteSize : 4, v.TypeName,
+                v.IsComposite, true, sourceFile, v.Fields.Count > 0 ? v.Fields : null));
+            if (v.Name == "_SEGGER_RTT") rtt = v.Address;
+        }
+        return rtt;
     }
 
     private (ArtifactSummary, List<ArtifactSymbol>) ParseMapFile(string path, string text, string sha)
@@ -443,8 +520,8 @@ public sealed class BuildArtifactParserEngine : IDisposable
         if (!_symbolsByCore.TryGetValue(coreIndex, out var list)) return Array.Empty<ArtifactSymbol>();
         IEnumerable<ArtifactSymbol> seq = list;
         if (onlyAddressable) seq = seq.Where(s => s.IsAddressable);
-        // code 是函数/代码标签（STT_FUNC），不是可监控变量，默认不作为符号搜索候选
-        if (!includeCode) seq = seq.Where(s => !string.Equals(s.TypeName, "code", StringComparison.OrdinalIgnoreCase));
+        // code 是函数/代码标签（STT_FUNC）及其指针别名，不是可监控变量，默认不作为符号搜索候选
+        if (!includeCode) seq = seq.Where(s => !IsCodeType(s.TypeName));
         // 仅 RAM：片内 SRAM 与外部 SRAM/SDRAM（FMC 0x6000_0000~0x8FFF_FFFF、0xC000_0000+）都算
         if (onlyRam) seq = seq.Where(s => IsRamRoute(RouteAddress(s.Address)));
         if (!string.Equals(source, "all", StringComparison.OrdinalIgnoreCase))

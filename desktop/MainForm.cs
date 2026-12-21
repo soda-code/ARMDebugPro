@@ -57,10 +57,16 @@ internal sealed class MainForm : Form
         Text = "ARMDebugPro " + AppVersion;
         AutoScaleMode = AutoScaleMode.None;
         BackColor = ColorTranslator.FromHtml("#F1F5F9");
-        MinimumSize = new Size(1080, 680);
+        // 窗口框整体按 75% 打开（缩小四分之一），字体与表格字号保持不变
+        const double frameScale = 0.75;
+        MinimumSize = new Size((int)Math.Round(1080 * frameScale), (int)Math.Round(680 * frameScale));
 
         var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
-        Size = new Size(Math.Min(1440, wa.Width - 80), Math.Min(900, wa.Height - 80));
+        int baseWidth = Math.Min(1440, wa.Width - 80);
+        int baseHeight = Math.Min(900, wa.Height - 80);
+        Size = new Size(
+            Math.Max(MinimumSize.Width, (int)Math.Round(baseWidth * frameScale)),
+            Math.Max(MinimumSize.Height, (int)Math.Round(baseHeight * frameScale)));
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.Sizable;
 

@@ -603,6 +603,79 @@
     }[ch]));
   }
 
+  // 字节数显示：用于符号解析结果表格的“大小”列
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v <= 0) return "—";
+    if (v < 1024) return `${v} B`;
+    return `${(v / 1024).toFixed(v % 1024 ? 1 : 0)} KB`;
+  }
+
+  // code 类型（函数/代码标签及 code * 等函数指针别名）不参与变量解析与添加
+  function isCodeType(typeName) {
+    const t = String(typeName == null ? "" : typeName).trim();
+    if (!/^code/i.test(t)) return false;
+    if (t.length === 4) return true;
+    return " *[&".includes(t[4]);
+  }
+
+  // 表头列宽可拖动调整，并持久化到 localStorage（双击手柄恢复自动列宽）
+  function enableColumnResize(table, key) {
+    if (!table || table.dataset.colResizable === "1") return;
+    table.dataset.colResizable = "1";
+    const ths = table.tHead && table.tHead.rows.length ? Array.from(table.tHead.rows[0].cells) : [];
+    if (!ths.length) return;
+    const storeKey = `armdebugpro.cols.${key}`;
+    let saved = [];
+    try { saved = JSON.parse(localStorage.getItem(storeKey) || "[]") || []; } catch { saved = []; }
+    if (saved.length !== ths.length || !saved.some(n => Number(n) > 24)) saved = [];
+    // 首次拖动前保持自动布局，避免固定布局把长符号路径列压得过窄
+    if (saved.length) {
+      table.style.tableLayout = "fixed";
+      ths.forEach((th, i) => { th.style.width = Number(saved[i]) + "px"; });
+    }
+    ths.forEach((th, i) => {
+      const grip = document.createElement("span");
+      grip.className = "col-resizer";
+      grip.title = "拖动调整列宽（双击恢复自动列宽）";
+      grip.addEventListener("mousedown", ev => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (table.style.tableLayout !== "fixed") {
+          const ws = ths.map(t => Math.round(t.getBoundingClientRect().width));
+          table.style.tableLayout = "fixed";
+          ths.forEach((t, j) => { t.style.width = ws[j] + "px"; });
+        }
+        const startX = ev.clientX;
+        const startW = th.getBoundingClientRect().width;
+        grip.classList.add("dragging");
+        document.body.style.cursor = "col-resize";
+        const move = e => {
+          const w = Math.max(48, Math.round(startW + e.clientX - startX));
+          th.style.width = w + "px";
+        };
+        const up = () => {
+          grip.classList.remove("dragging");
+          document.body.style.cursor = "";
+          document.removeEventListener("mousemove", move);
+          document.removeEventListener("mouseup", up);
+          localStorage.setItem(storeKey, JSON.stringify(ths.map(t => Math.round(t.getBoundingClientRect().width))));
+        };
+        document.addEventListener("mousemove", move);
+        document.addEventListener("mouseup", up);
+      });
+      grip.addEventListener("dblclick", ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        table.style.tableLayout = "";
+        ths.forEach(t => { t.style.width = ""; });
+        localStorage.removeItem(storeKey);
+      });
+      th.appendChild(grip);
+    });
+  }
+
   // g_motor.foc.id_ref -> "gmfid"，支持驼峰首字母检索
   function camelInitials(str) {
     const s = String(str || "");
@@ -617,9 +690,9 @@
 
   // 网关 /artifacts 解析出的真实符号 → 与内置目录同构的目录项
   function gatewaySymbolsToCatalog(rows) {
-    // code = 函数/代码标签（STT_FUNC），不是可监控变量，候选列表里直接剔除
+    // code = 函数/代码标签（STT_FUNC）及 code * 等别名，不是可监控变量，候选列表里直接剔除
     return rows
-      .filter(row => String(row.typeName || "").toLowerCase() !== "code")
+      .filter(row => !isCodeType(row.typeName))
       .map(row => ({
       name: row.name,
       source: row.sourceType || "SYM",
@@ -653,6 +726,7 @@
         path: sym.name,
         source: sym.source,
         address: sym.address,
+        size: sym.size || 0,
         type: sym.type,
         file: sym.file || "",
         offset: "",
@@ -726,8 +800,8 @@
         </select>
       </div>
       <div style="max-height:300px;overflow:auto;border:1px solid var(--border);border-radius:var(--r-2);">
-        <table class="grid">
-          <thead><tr><th style="width:30px;"></th><th>符号 / 成员路径</th><th>来源</th><th>地址</th><th>类型</th></tr></thead>
+        <table class="grid compact">
+          <thead><tr><th style="width:24px;"></th><th>符号 / 成员路径</th><th>来源</th><th>类型</th><th>偏移</th><th>地址</th><th>大小</th></tr></thead>
           <tbody id="symBody"></tbody>
         </table>
       </div>
@@ -737,12 +811,13 @@
         </label>
         <div style="display:flex;gap:8px;align-items:center;">
           <span id="symCount" style="font-size:12px;color:var(--text-3);">0 个匹配</span>
-          <span style="font-size:11.5px;color:var(--text-3);">双击变量即可添加</span>
+          <span style="font-size:11.5px;color:var(--text-3);">双击变量/结构体即可添加</span>
           <button class="btn" id="symClose">关闭</button>
         </div>
-      </div>`, 620);
+      </div>`, 460);
 
     const body = pop.querySelector("#symBody");
+    enableColumnResize(body.closest("table"), "symbols");
     const isWatched = path => state.watchList.some(w => w.path === path);
 
     function parentRow(p, expanded, watched) {
@@ -753,15 +828,17 @@
         : "";
       const tags = !p.addressable ? `<span class="tag opt">已优化</span>`
         : watched ? `<span class="tag">已在监控</span>`
-        : p.composite ? `<span class="tag">struct · ${p.children.length}</span>` : "";
+        : p.composite ? `<span class="tag">${String(p.type || "").includes("[") ? "array" : "struct"} · ${p.children.length}</span>` : "";
       if (p.composite && p.addressable) ss.navRows.push({ entry: p, toggle: true });
       else if (pickable) ss.navRows.push({ entry: p, toggle: false });
       return `<tr data-nav="${escapeHtml(p.path)}" style="${p.addressable ? "" : "opacity:.48;"}" title="${p.addressable ? "双击添加" : "该符号已优化，无法监控"}">
         <td style="text-align:center;">${toggle}</td>
         <td class="mono" style="font-weight:600;">${escapeHtml(p.name)} ${tags}</td>
         <td><span class="tag ${escapeHtml(p.source.toLowerCase())}">${escapeHtml(p.source)}</span></td>
-        <td class="mono">${escapeHtml(p.address)}</td>
         <td class="mono">${escapeHtml(p.type)}</td>
+        <td class="mono">—</td>
+        <td class="mono">${escapeHtml(p.address)}</td>
+        <td class="mono">${fmtBytes(p.size)}</td>
       </tr>`;
     }
 
@@ -770,10 +847,12 @@
       if (!watched) ss.navRows.push({ entry: child, toggle: false });
       return `<tr data-nav="${escapeHtml(child.path)}" title="${watched ? "已在监控" : "双击添加"}">
         <td></td>
-        <td class="mono" style="padding-left:22px;color:var(--text-2);">↳ ${escapeHtml(child.name)} <span style="color:var(--text-3);">${escapeHtml(child.offset)}</span> ${watched ? `<span class="tag">已在监控</span>` : ""}</td>
+        <td class="mono" style="padding-left:22px;color:var(--text-2);">↳ ${escapeHtml(child.name)} ${watched ? `<span class="tag">已在监控</span>` : ""}</td>
         <td><span class="tag ${escapeHtml(child.source.toLowerCase())}">${escapeHtml(child.source)}</span></td>
-        <td class="mono">${escapeHtml(child.address)}</td>
         <td class="mono">${escapeHtml(child.type)}</td>
+        <td class="mono">${escapeHtml(child.offset || "—")}</td>
+        <td class="mono">${escapeHtml(child.address)}</td>
+        <td class="mono">${fmtBytes(child.size)}</td>
       </tr>`;
     }
 
@@ -825,7 +904,7 @@
 
       body.innerHTML = rows.length
         ? rows.join("")
-        : `<tr><td colspan="5" style="padding:14px;text-align:center;color:var(--text-3);">没有匹配的符号，试试更短的关键字或切换来源</td></tr>`;
+        : `<tr><td colspan="7" style="padding:14px;text-align:center;color:var(--text-3);">没有匹配的符号，试试更短的关键字或切换来源</td></tr>`;
       if (ss.cursor >= ss.navRows.length) ss.cursor = ss.navRows.length - 1;
       highlightCursor();
       pop.querySelector("#symCount").textContent = groups.length > renderedGroups
@@ -860,6 +939,7 @@
     // 双击 / 回车：直接加入监控列表，弹层保持打开，方便连续双击添加多个变量
     async function addEntry(entry) {
       if (!entry) return;
+      if (isCodeType(entry.type)) { toast("code 类型不参与变量解析"); return; }
       if (!entry.addressable) { toast("该符号已被链接器优化，无法监控"); return; }
       if (isWatched(entry.path)) { toast(`${entry.path} 已在监控列表`); return; }
 
@@ -930,21 +1010,35 @@
       renderList();
     });
 
+    // 行点击：单击结构体延迟展开，短时间内的第二次点击视为双击 → 添加变量。
+    // 自己在 click 里判定双击，避免首次点击重绘列表后浏览器 dblclick 丢失。
+    let rowClickTimer = null;
+    let lastClick = { path: null, at: 0 };
     body.addEventListener("click", ev => {
       const expBtn = ev.target.closest("[data-exp]");
-      if (expBtn) { toggleExpand(expBtn.dataset.exp); return; }
+      if (expBtn) { clearTimeout(rowClickTimer); lastClick = { path: null, at: 0 }; toggleExpand(expBtn.dataset.exp); return; }
       const tr = ev.target.closest("tr[data-nav]");
       if (!tr) return;
       const entry = byPath.get(tr.dataset.nav);
-      if (entry) toggleRow(entry);
-    });
-    // 双击行 = 直接添加变量（复选框已移除）
-    body.addEventListener("dblclick", ev => {
-      const tr = ev.target.closest("tr[data-nav]");
-      if (!tr) return;
-      ev.preventDefault();
-      const entry = byPath.get(tr.dataset.nav);
-      if (entry) addEntry(entry);
+      if (!entry) return;
+
+      const now = Date.now();
+      if (entry.path === lastClick.path && now - lastClick.at < 450) {
+        // 双击：加入监控（结构体连同成员一起加入）
+        clearTimeout(rowClickTimer);
+        lastClick = { path: null, at: 0 };
+        addEntry(entry);
+        return;
+      }
+      lastClick = { path: entry.path, at: now };
+      if (!entry.composite) return; // 标量行单击无需处理
+      clearTimeout(rowClickTimer);
+      rowClickTimer = setTimeout(() => {
+        if (lastClick.path === entry.path) {
+          lastClick = { path: null, at: 0 };
+          toggleRow(entry);
+        }
+      }, 460);
     });
 
     pop.querySelector("#symClose").onclick = closePopovers;
@@ -1636,15 +1730,15 @@
       </div>
       <div class="card-body" id="watchBody">
         ${state.watchView === "Table" ? `
-          <table class="grid">
-            <thead><tr><th>通道</th><th>符号路径 (DWARF / MAP)</th><th>来源</th><th>权限</th><th>地址</th><th>类型</th><th>实时值</th><th style="width:58px;">曲线</th><th>操作</th></tr></thead>
+          <table class="grid compact">
+            <thead><tr><th>通道</th><th>符号路径 (DWARF / MAP)</th><th>来源</th><th>权限</th><th>地址</th><th>类型</th><th>实时值</th><th style="width:52px;">曲线</th><th>操作</th></tr></thead>
             <tbody>
               ${state.watchList.map((w, idx) => `
                 <tr>
                   <td><span class="dot" style="background:${w.color};width:10px;height:10px;"></span></td>
                   <td class="mono" style="font-weight:600;">
                     ${w.composite ? `<button class="btn" data-exw="${idx}" style="height:20px;padding:0 5px;margin-right:5px;">${w.expanded ? "▾" : "▸"}</button>` : ""}${w.path}
-                    ${w.composite ? `<span class="tag" style="margin-left:6px;">struct · ${w.fields.length} 成员</span>` : ""}
+                    ${w.composite ? `<span class="tag" style="margin-left:6px;">${String(w.type || "").includes("[") ? "array" : "struct"} · ${w.fields.length} 成员</span>` : ""}
                   </td>
                   <td><span class="tag ${w.source.toLowerCase()}">${w.source}</span></td>
                   <td>${w.perm}</td>
@@ -1658,18 +1752,23 @@
                   </td>
                   <td><button class="btn danger" data-delw="${idx}" style="height:22px;padding:0 7px;">移除</button></td>
                 </tr>
-                ${w.composite && w.expanded ? w.fields.map((f, fi) => `
+                ${w.composite && w.expanded ? `
                 <tr>
-                  <td></td>
-                  <td class="mono" style="padding-left:26px;color:var(--text-2);">↳ ${f.name} <span style="color:var(--text-3);">${f.offset}</span></td>
-                  <td><span class="tag ${w.source.toLowerCase()}">${w.source}</span></td>
-                  <td>—</td>
-                  <td class="mono">${f.address}</td>
-                  <td class="mono">${f.type}</td>
-                  <td class="mono tnum" style="color:var(--text-2);" id="wval-${idx}-${fi}">${f.display}</td>
-                  <td></td>
-                  <td></td>
-                </tr>`).join("") : ""}`).join("")}
+                  <td colspan="9" style="padding:0;background:#FBFCFE;">
+                    <table class="grid compact" style="margin:3px 10px 8px 28px;width:calc(100% - 38px);">
+                      <thead><tr><th>成员</th><th>类型</th><th>偏移</th><th>地址</th><th>实时值</th></tr></thead>
+                      <tbody>
+                        ${w.fields.map((f, fi) => `<tr>
+                          <td class="mono" style="color:var(--text-2);">↳ ${f.name}</td>
+                          <td class="mono">${f.type}</td>
+                          <td class="mono">${f.offset || "—"}</td>
+                          <td class="mono">${f.address}</td>
+                          <td class="mono tnum" style="color:var(--text-2);" id="wval-${idx}-${fi}">${f.display}</td>
+                        </tr>`).join("")}
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>` : ""}`).join("")}
             </tbody>
           </table>` : `
           <div style="padding:10px 14px;display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start;border-bottom:1px solid var(--border);background:#FAFBFD;max-height:172px;overflow:auto;">
@@ -1691,8 +1790,9 @@
             <canvas id="waveCanvas" style="width:100%;height:100%;display:block;"></canvas>
           </div>`}
       </div>
-      ${footerHtml("已监控 " + state.watchList.length + " 个变量 · 「曲线」列可开关绘图")}`;
+      ${footerHtml("已监控 " + state.watchList.length + " 个变量 · 拖动表头分隔线可调列宽 · 「曲线」列可开关绘图")}`;
 
+    enableColumnResize(card.querySelector("#watchBody table.grid"), "watch");
     card.querySelector("#watchViewSel").onchange = (e) => { state.watchView = e.target.value; renderPage(); };
     const watchRateSel = card.querySelector("#watchRateSel");
     if (watchRateSel) watchRateSel.onchange = (e) => { setReadIntervalMs(+e.target.value, { toast: true }); renderPage(); };
@@ -2865,7 +2965,7 @@
         </select>
         <button class="btn primary" id="flStartBtn" ${state.flashBusy ? "disabled" : ""}>${state.flashBusy ? "⏳ 烧录中..." : "⚡ 开始下载"}</button>
         <div class="toolbar-spacer"></div>
-        <span class="tele-pill mono">⚡ ${algoLoaded ? "算法就绪" : "未加载算法"}</span>
+        <span class="tele-pill mono">⚡ ${algoLoaded ? "算法就绪" : "J-Link 内置"}</span>
       </div>
       <div class="card-body">
         <div class="section-block">
@@ -2878,7 +2978,7 @@
           </div>
         </div>
         <div class="section-block">
-          <div class="section-title"><span>2. 下载算法 (Programming Algorithm)</span>${algoTag}</div>
+          <div class="section-title"><span>2. 下载算法 (可选，.FLM 解析/载入)</span>${algoTag}</div>
           <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center;">
             <button class="btn primary" id="flAddAlgo" ${state.flashAlgoBusy ? "disabled" : ""}>${state.flashAlgoBusy ? "⏳ 解析中..." : "➕ 添加算法..."}</button>
             <button class="btn" id="flClearAlgo" ${algoLoaded ? "" : "disabled"}>🗑 清空</button>
@@ -2911,11 +3011,11 @@
         <div class="section-block" style="border-bottom:none;">
           <div class="section-title"><span>4. 烧录日志</span></div>
           <div class="mono" style="font-size:12px;line-height:1.7;color:var(--text-2);">
-            ${state.flashLogs.length ? state.flashLogs.map(l => `<div>${l}</div>`).join("") : "尚未执行下载：先加载下载算法，再点击「⚡ 开始下载」。"}
+            ${state.flashLogs.length ? state.flashLogs.map(l => `<div>${l}</div>`).join("") : "尚未执行下载：选择镜像后点击「⚡ 开始下载」（J-Link 原生下载，无需加载 .FLM）。"}
           </div>
         </div>
       </div>
-      ${footerHtml(algoLoaded ? `下载算法 ${algos.length} 个` : "未加载下载算法")}`;
+      ${footerHtml(algoLoaded ? `下载算法 ${algos.length} 个` : "J-Link 原生下载（无需 .FLM）")}`;
 
     card.querySelector("#flScope").onchange = (e) => { state.flashScope = e.target.value; renderPage(); };
     card.querySelector("#flErase").onchange = (e) => { state.flashErase = e.target.value; renderPage(); };
@@ -2955,12 +3055,13 @@
     card.querySelector("#flStartBtn").onclick = async () => {
       state.flashBusy = true; renderPage();
       const res = await api("POST", "/api/v1/flash/program", {
+        filePath: state.elfPath,
         targetScope: state.flashScope, eraseMode: state.flashErase, verify: state.flashVerify, resetAndRun: state.flashResetRun
       });
       state.flashBusy = false;
       if (res && res.ok) {
         state.flashProgress = 100;
-        state.flashLogs = [`[完成] ${JSON.stringify(res.data)}`];
+        state.flashLogs = [`[完成] ${res.data && res.data.message ? res.data.message : JSON.stringify(res.data)}`];
         toast("下载完成");
       } else {
         state.flashProgress = 0;

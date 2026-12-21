@@ -855,8 +855,13 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
             string erase = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("eraseMode", out var er) ? er.GetString() ?? "Sector" : _params.Get("flash.eraseMode", "Sector");
             bool verify = body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("verify", out var vf) || vf.GetBoolean();
             bool resetRun = body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("resetAndRun", out var rr) || rr.GetBoolean();
+            string filePath = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("filePath", out var fp)
+                ? fp.GetString() ?? ""
+                : "";
+            if (string.IsNullOrWhiteSpace(filePath))
+                filePath = _artifacts.GetSummary(0)?.FilePath ?? "";
 
-            var (ok, err, msg, res) = await _flash.ProgramAsync(scope, erase, verify, resetRun);
+            var (ok, err, msg, res) = await _flash.ProgramAsync(scope, erase, verify, resetRun, filePath);
             return ok
                 ? Ok(res)
                 : Results.Json(ApiEnvelope<object?>.Fail(err!, msg, _params.SecurityMode, res), statusCode: 400);
@@ -1106,6 +1111,14 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
                     string? customType = it.TryGetProperty("dataType", out var dt) ? dt.GetString() : null;
                     string? sourceType = it.TryGetProperty("source", out var st) ? st.GetString() : null;
                     if (string.IsNullOrWhiteSpace(path)) continue;
+                    // code 类型（函数/代码标签及 code * 别名）不是可监控变量，直接拒绝
+                    string typeProbe = (customType ?? "").Trim();
+                    if (typeProbe.StartsWith("code", StringComparison.OrdinalIgnoreCase) &&
+                        (typeProbe.Length == 4 || " *[&".IndexOf(typeProbe[4]) >= 0))
+                    {
+                        skipped.Add(new { path, reason = "code_type_not_monitorable" });
+                        continue;
+                    }
                     if (_watchList.ContainsKey(path))
                     {
                         skipped.Add(new { path, reason = "already_watched" });
