@@ -39,7 +39,11 @@
   <ItemGroup>
     <EmbeddedResource Include="..\index.html" LogicalName="web/index.html" />
     <EmbeddedResource Include="..\assets\theme.css" LogicalName="web/assets/theme.css" />
-    <EmbeddedResource Include="..\assets\app.js" LogicalName="web/assets/app.js" />
-    <EmbeddedResource Include="..\assets\data.js" LogicalName="web/assets/data.js" />
+    <EmbeddedResource Include="..\assets\modules\api.js" LogicalName="web/assets/modules/api.js" />
+    <EmbeddedResource Include="..\assets\modules\data.js" LogicalName="web/assets/modules/data.js" />
+    <EmbeddedResource Include="..\assets\modules\mcu_presets.js" LogicalName="web/assets/modules/mcu_presets.js" />
+    <EmbeddedResource Include="..\assets\modules\svd_families.js" LogicalName="web/assets/modules/svd_families.js" />
+    <EmbeddedResource Include="..\assets\modules\svd_extensions.js" LogicalName="web/assets/modules/svd_extensions.js" />
+    <EmbeddedResource Include="..\assets\modules\app.js" LogicalName="web/assets/modules/app.js" />
   </ItemGroup>
 </Project>

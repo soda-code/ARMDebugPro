@@ -1,6 +1,9 @@
+import { ARM_DATA } from "./data.js";
+import { createApi } from "./api.js";
+
 /* ARMDebugPro V1.0.01.R Single-Card Frontend Engine */
 (function () {
-  const { DEVICE_CATALOG, SVD_FAMILIES, resolveDeviceProfile } = window.ARM_DATA;
+  const { DEVICE_CATALOG, SVD_FAMILIES, resolveDeviceProfile } = ARM_DATA;
   const urlPort = new URLSearchParams(location.search).get("port") || "5080";
   const API_BASE = `http://127.0.0.1:${urlPort}`;
 
@@ -278,19 +281,7 @@
     });
   }
 
-  // --- API helper (graceful offline fallback) ---
-  async function api(method, path, body) {
-    try {
-      const res = await fetch(API_BASE + path, {
-        method,
-        headers: { "Content-Type": "application/json", "X-ArmDebug-LocalUI": "1" },
-        body: body ? JSON.stringify(body) : undefined
-      });
-      return await res.json();
-    } catch {
-      return null;
-    }
-  }
+  const api = createApi(API_BASE);
 
   // --- Toast ---
   let toastTimer = null;

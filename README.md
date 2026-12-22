@@ -53,12 +53,17 @@ ARMDebugPro/
 ├── index.html                          # Web UI 入口（单卡片前端）
 ├── assets/
 │   ├── theme.css                       # 主题样式
-│   ├── app.js                          # 前端逻辑
-│   └── data.js                         # 内置芯片/器件族与外设寄存器库
+│   └── modules/                        # 原生 ES Modules
+│       ├── app.js                      # 前端主逻辑（导入 data/api 模块）
+│       ├── api.js                      # 网关 HTTP 通信封装
+│       ├── data.js                     # ARM_DATA 聚合与器件解析
+│       ├── mcu_presets.js              # 芯片选型目录与族匹配规则
+│       ├── svd_families.js             # 内置 SVD 器件族与外设模板
+│       └── svd_extensions.js           # 扩展硬件寄存器库
 ├── core/                               # ArmDebugPro.Core（net10.0 类库）
-│   ├── Gateway/KestrelGatewayHost.cs   # 本地网关与 REST/WebSocket/MCP 接口
+│   ├── Gateway/                        # 本地网关宿主 + 按领域拆分的 Endpoint partial 类
 │   ├── Models/ApiEnvelope.cs           # 统一响应信封
-│   └── Services/                       # 探针抽象、产物解析、SVD、Flash、规则、终端等
+│   └── Services/                       # IProbeBackend/JLinkProbeBackend/JLinkBusArbiter、IBuildArtifactParser 等
 ├── desktop/                            # ArmDebugPro.Desktop（WinForms 桌面宿主）
 │   ├── MainForm.cs                     # 无边框主窗体与 WebView2 宿主
 │   ├── WebAssets.cs                    # 内嵌 Web 资源释放与缓存清理

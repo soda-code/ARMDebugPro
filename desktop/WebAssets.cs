@@ -10,8 +10,12 @@ public static class WebAssets
     {
         ("web/index.html", "index.html"),
         ("web/assets/theme.css", Path.Combine("assets", "theme.css")),
-        ("web/assets/app.js", Path.Combine("assets", "app.js")),
-        ("web/assets/data.js", Path.Combine("assets", "data.js"))
+        ("web/assets/modules/api.js", Path.Combine("assets", "modules", "api.js")),
+        ("web/assets/modules/data.js", Path.Combine("assets", "modules", "data.js")),
+        ("web/assets/modules/mcu_presets.js", Path.Combine("assets", "modules", "mcu_presets.js")),
+        ("web/assets/modules/svd_families.js", Path.Combine("assets", "modules", "svd_families.js")),
+        ("web/assets/modules/svd_extensions.js", Path.Combine("assets", "modules", "svd_extensions.js")),
+        ("web/assets/modules/app.js", Path.Combine("assets", "modules", "app.js"))
     };
 
     public static string ExtractToVersionedFolder()

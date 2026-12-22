@@ -155,9 +155,9 @@ assets/
 - [x] 移除根目录 `rm0477-*.pdf` 并清理 Git 历史大文件（核实：PDF 从未入库，无需 `filter-repo`）
 - [x] 清理 `obj/`、`bin/` 目录，更新 `.gitignore` 与 `scripts/build.ps1`（已补 `*.zip`，`build.ps1` 已前置 `dotnet clean`）
 - [x] 将 `armdebugpro_v4_12.md` 移动至 `docs/`
-- [ ] 拆分 `KestrelGatewayHost.cs` 为按领域划分的 Endpoint 类
-- [ ] 拆分 `IProbeBackend.cs` 与 `BuildArtifactParserEngine.cs` 的接口与具体实现
-- [ ] 将 `assets/app.js` 与 `assets/data.js` 重构为 ES Modules 目录结构
+- [x] 拆分 `KestrelGatewayHost.cs` 为按领域划分的 Endpoint 类
+- [x] 拆分 `IProbeBackend.cs` 与 `BuildArtifactParserEngine.cs` 的接口与具体实现
+- [x] 将 `assets/app.js` 与 `assets/data.js` 重构为 ES Modules 目录结构
 - [x] 创建 `ArmDebugPro.Core.Tests` 并完成核心解析器与解码器单元测试
 - [x] 为 Kestrel 网关增加 `127.0.0.1` 绑定限制与会话 Token 鉴权
 - [x] 增加网关动态空闲端口回退与 `session.json` 原子写入
