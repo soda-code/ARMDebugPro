@@ -113,20 +113,39 @@ internal sealed class DwarfDebugInfoParser
     private const int FormAddrx3 = 0x2b;
     private const int FormAddrx4 = 0x2c;
 
-    private readonly byte[] _elf;
     private readonly bool _is64;
     private readonly bool _le;
     private readonly Dictionary<string, byte[]> _sections = new(StringComparer.Ordinal);
+
+    // 仅加载 DWARF 解析实际引用的调试节，避免把整个 ELF（含代码/数据段）复制进托管堆
+    private static readonly HashSet<string> NeededSections = new(StringComparer.Ordinal)
+    {
+        ".debug_info", ".debug_abbrev", ".debug_str", ".debug_line_str", ".debug_str_offsets", ".debug_addr"
+    };
 
     private int _typeCount;
     private int _cuCount;
 
     public DwarfDebugInfoParser(byte[] elf, bool is64, bool le)
     {
-        _elf = elf;
         _is64 = is64;
         _le = le;
-        LoadSections();
+        LoadSections(EnumerateSections(elf, is64, le), (offset, size) =>
+        {
+            if (offset < 0 || size <= 0 || offset > elf.Length || size > elf.Length - offset) return null;
+            var raw = new byte[size];
+            Buffer.BlockCopy(elf, (int)offset, raw, 0, (int)size);
+            return raw;
+        });
+    }
+
+    /// <summary>直接从 ELF 文件按节表读取调试节，避免为解析 DWARF 先把整个镜像读入内存。</summary>
+    public DwarfDebugInfoParser(string elfPath, bool is64, bool le)
+    {
+        _is64 = is64;
+        _le = le;
+        using var fs = new FileStream(elfPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        LoadSections(EnumerateSections(fs, is64, le), (offset, size) => ReadFileSection(fs, offset, size));
     }
 
     /// <summary>粗判镜像是否带 .debug_info（不解析，仅用于避免无谓开销）。</summary>
@@ -135,6 +154,18 @@ internal sealed class DwarfDebugInfoParser
         try
         {
             foreach (var s in EnumerateSections(elf, is64, le))
+                if (s.Name == ".debug_info" && s.Size > 0) return true;
+        }
+        catch { /* 非标准节表：直接放弃 DWARF */ }
+        return false;
+    }
+
+    public static bool HasDebugInfo(string elfPath, bool is64, bool le)
+    {
+        try
+        {
+            using var fs = new FileStream(elfPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            foreach (var s in EnumerateSections(fs, is64, le))
                 if (s.Name == ".debug_info" && s.Size > 0) return true;
         }
         catch { /* 非标准节表：直接放弃 DWARF */ }
@@ -275,13 +306,57 @@ internal sealed class DwarfDebugInfoParser
         return list;
     }
 
-    private void LoadSections()
+    private static List<ElfSection> EnumerateSections(FileStream fs, bool is64, bool le)
     {
-        foreach (var s in EnumerateSections(_elf, _is64, _le))
+        var list = new List<ElfSection>();
+        int minEhSize = is64 ? 64 : 52;
+        if (fs.Length < minEhSize) return list;
+        var eh = new byte[is64 ? 64 : 52];
+        if (!TryReadAt(fs, 0, eh)) return list;
+
+        long shoff = is64 ? (long)ReadU64(eh, 40, le) : ReadU32(eh, 32, le);
+        int shentsize = is64 ? ReadU16(eh, 58, le) : ReadU16(eh, 46, le);
+        int shnum = is64 ? ReadU16(eh, 60, le) : ReadU16(eh, 48, le);
+        int shstrndx = is64 ? ReadU16(eh, 62, le) : ReadU16(eh, 50, le);
+        int minShEnt = is64 ? 64 : 40;
+        if (shoff <= 0 || shnum <= 0 || shentsize < minShEnt || shstrndx >= shnum) return list;
+
+        long tableSize = (long)shentsize * shnum;
+        if (tableSize <= 0 || tableSize > 16 * 1024 * 1024 || shoff > fs.Length || tableSize > fs.Length - shoff) return list;
+        var shTable = new byte[(int)tableSize];
+        if (!TryReadAt(fs, shoff, shTable)) return list;
+
+        int SecOff(int i) => i * shentsize;
+        long NameOff(int i) => ReadU32(shTable, SecOff(i), le);
+        long FileOff(int i) => is64 ? (long)ReadU64(shTable, SecOff(i) + 24, le) : ReadU32(shTable, SecOff(i) + 16, le);
+        long SecSize(int i) => is64 ? (long)ReadU64(shTable, SecOff(i) + 32, le) : ReadU32(shTable, SecOff(i) + 20, le);
+        uint SecFlags(int i) => ReadU32(shTable, SecOff(i) + 8, le);
+
+        long strTabOff = FileOff(shstrndx);
+        long strTabSize = SecSize(shstrndx);
+        if (strTabOff <= 0 || strTabSize <= 0 || strTabSize > 16 * 1024 * 1024
+            || strTabOff > fs.Length || strTabSize > fs.Length - strTabOff) return list;
+        var strTab = new byte[(int)strTabSize];
+        if (!TryReadAt(fs, strTabOff, strTab)) return list;
+
+        for (int i = 0; i < shnum; i++)
         {
-            if (s.Offset + s.Size > _elf.Length) continue;
-            var raw = new byte[s.Size];
-            Array.Copy(_elf, s.Offset, raw, 0, s.Size);
+            long nameOff = NameOff(i);
+            string name = nameOff >= 0 && nameOff < strTab.Length ? ReadCString(strTab, (int)nameOff) : string.Empty;
+            long fo = FileOff(i), sz = SecSize(i);
+            if (fo <= 0 || sz <= 0) continue;
+            list.Add(new ElfSection(name, fo, sz, SecFlags(i)));
+        }
+        return list;
+    }
+
+    private void LoadSections(IEnumerable<ElfSection> sections, Func<long, long, byte[]?> readSection)
+    {
+        foreach (var s in sections)
+        {
+            if (!NeededSections.Contains(s.Name)) continue;
+            var raw = readSection(s.Offset, s.Size);
+            if (raw is null) continue;
             // SHF_COMPRESSED：解压 ELF 压缩节（gABI），失败则保留原样
             if ((s.Flags & 0x800) != 0)
             {
@@ -289,6 +364,28 @@ internal sealed class DwarfDebugInfoParser
                 catch { /* 保留压缩数据，后续解析失败即忽略该节 */ }
             }
             _sections[s.Name] = raw;
+        }
+    }
+
+    private static byte[]? ReadFileSection(FileStream fs, long offset, long size)
+    {
+        if (offset < 0 || size <= 0 || size > int.MaxValue || offset > fs.Length || size > fs.Length - offset) return null;
+        var raw = new byte[(int)size];
+        return TryReadAt(fs, offset, raw) ? raw : null;
+    }
+
+    private static bool TryReadAt(FileStream fs, long offset, byte[] buffer)
+    {
+        try
+        {
+            if (offset < 0 || offset > fs.Length || buffer.Length > fs.Length - offset) return false;
+            fs.Position = offset;
+            fs.ReadExactly(buffer);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

@@ -37,6 +37,68 @@ public sealed class ParameterStoreTests
     }
 
     [Fact]
+    public void Defaults_UseLowMemoryBufferConfiguration()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "armdebugpro-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new ParameterStore(dir);
+            Assert.Equal(15000, store.Get("rtt.maxBufferLines", 0));
+            Assert.Equal(10000, store.Get("watch.bufferDepth", 0));
+            Assert.False(store.Get("recorder.enabled", true));
+            Assert.Equal(5, store.Get("recorder.ringBufferMinutes", 0));
+            Assert.Equal("FullDwarf", store.Get("symbols.dwarfParseMode", ""));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* ignore cleanup errors */ }
+        }
+    }
+
+    [Fact]
+    public void LegacyDraft_OldBufferDefaults_AreMigratedOnce()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "armdebugpro-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // 旧版草稿没有 __schemaVersion，且保存了旧默认值
+            File.WriteAllText(Path.Combine(dir, "last-session.armproj"), """
+                {
+                  "recorder.enabled": true,
+                  "recorder.ringBufferMinutes": 10,
+                  "rtt.maxBufferLines": 100000,
+                  "watch.pollIntervalMs": 250
+                }
+                """);
+            var migrated = new ParameterStore(dir);
+            Assert.False(migrated.Get("recorder.enabled", true));
+            Assert.Equal(5, migrated.Get("recorder.ringBufferMinutes", 0));
+            Assert.Equal(15000, migrated.Get("rtt.maxBufferLines", 0));
+            Assert.Equal(250, migrated.Get("watch.pollIntervalMs", 0));
+
+            // v2 草稿里用户显式设置为 true/10 的值不再被迁移
+            File.WriteAllText(Path.Combine(dir, "last-session.armproj"), """
+                {
+                  "__schemaVersion": 2,
+                  "recorder.enabled": true,
+                  "recorder.ringBufferMinutes": 10,
+                  "rtt.maxBufferLines": 100000
+                }
+                """);
+            var restored = new ParameterStore(dir);
+            Assert.True(restored.Get("recorder.enabled", false));
+            Assert.Equal(10, restored.Get("recorder.ringBufferMinutes", 0));
+            Assert.Equal(100000, restored.Get("rtt.maxBufferLines", 0));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* ignore cleanup errors */ }
+        }
+    }
+
+    [Fact]
     public void LegacyDefaultPollInterval_IsNormalizedByPatchValidation()
     {
         var dir = Path.Combine(Path.GetTempPath(), "armdebugpro-tests", Guid.NewGuid().ToString("N"));

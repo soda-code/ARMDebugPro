@@ -50,9 +50,8 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     // 变量读取轮询周期（ms）：10–5000，默认 120（全局设置 → 读取速率 / 变量波形页下拉可改）
     readIntervalMs: 120,
     watchList: [],
-    waveSeries: {},
-    // 与 waveSeries 一一对应的采样时刻（ms），供波形 X 轴自动时间窗使用
-    waveTime: {},
+    // 固定容量 TypedArray 环形缓冲（值 + 采样时刻），避免 JS 数组 push/shift 造成堆碎片
+    waveRings: {},
     // 每个波形通道当前绑定的符号地址：地址变化（重载产物/换工程）时自动丢弃旧历史
     waveAddr: {},
     // 连续多帧落到全新量级（目标复位 / 量纲突变）的候选计数：确认后重建该通道波形量程
@@ -2011,17 +2010,50 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
   let lastTimingAt = 0;
   let snapDrops = 0;
 
+  const WAVE_RING_CAPACITY = 240;
+
+  // 定长 TypedArray 环形缓冲：覆盖最旧样本时零分配、无数组搬移，长期运行不产生 V8 数组碎片
+  class WaveformRingBuffer {
+    constructor(capacity = WAVE_RING_CAPACITY) {
+      this.capacity = capacity;
+      this.values = new Float32Array(capacity);
+      this.times = new Float64Array(capacity);
+      this.head = 0;
+      this.length = 0;
+    }
+    push(value, ts) {
+      this.values[this.head] = value;
+      this.times[this.head] = ts;
+      this.head = (this.head + 1) % this.capacity;
+      if (this.length < this.capacity) this.length++;
+    }
+    clear() {
+      this.head = 0;
+      this.length = 0;
+    }
+    indexAt(i) {
+      return (this.head - this.length + i + this.capacity) % this.capacity;
+    }
+    valueAt(i) { return this.values[this.indexAt(i)]; }
+    timeAt(i) { return this.times[this.indexAt(i)]; }
+    lastValue() { return this.length ? this.values[this.indexAt(this.length - 1)] : 0; }
+    recent(n) {
+      const count = Math.min(this.length, n);
+      const out = new Array(count);
+      for (let i = 0; i < count; i++) out[i] = this.valueAt(this.length - count + i);
+      return out;
+    }
+  }
+
   function resetWaveHistory(path) {
     if (!path) return;
-    delete state.waveSeries[path];
-    delete state.waveTime[path];
+    delete state.waveRings[path];
     delete state.waveAddr[path];
     delete state.waveShift[path];
   }
 
   function resetAllWaveHistory() {
-    state.waveSeries = {};
-    state.waveTime = {};
+    state.waveRings = {};
     state.waveAddr = {};
     state.waveShift = {};
   }
@@ -2041,19 +2073,15 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       resetWaveHistory(w.path);
       state.waveAddr[w.path] = w.address;
     }
-    let series = state.waveSeries[w.path];
-    let times = state.waveTime[w.path];
-    if (!series) {
-      series = state.waveSeries[w.path] = [];
-      times = state.waveTime[w.path] = [];
-    }
-    if (series.length >= 8) {
+    let ring = state.waveRings[w.path];
+    if (!ring) ring = state.waveRings[w.path] = new WaveformRingBuffer();
+    if (ring.length >= 8) {
       let shift = state.waveShift[w.path];
       let far = false;
       if (shift && shift.count > 0) {
         far = isWaveRegimeShift(value, shift.lo, shift.hi, shift.mag);
       } else {
-        const recent = series.slice(-16);
+        const recent = ring.recent(16);
         let lo = Infinity, hi = -Infinity;
         for (const x of recent) { if (x < lo) lo = x; if (x > hi) hi = x; }
         const mag = Math.max(Math.abs(lo), Math.abs(hi), 1);
@@ -2065,18 +2093,14 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       if (far) {
         shift.count += 1;
         if (shift.count >= 3) {
-          series.length = 0;
-          times.length = 0;
+          ring.clear();
           delete state.waveShift[w.path];
         }
       } else if (shift) {
         delete state.waveShift[w.path];
       }
     }
-    series.push(value);
-    times.push(Date.now());
-    if (series.length > 240) series.shift();
-    if (times.length > 240) times.shift();
+    ring.push(value, Date.now());
   }
 
   // 采样时序自检：前端往返 RTT + 后端读取/解码耗时，每 2s 刷新一次
@@ -2180,10 +2204,14 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
 
   // 波形 Y 轴量程：样本足够多时剔除首尾极端离群点（例如单次误读尖峰或旧量纲残留的旧样本），
   // 避免少数异常值把整幅实时波形压成贴边直线；被剔除的尖峰仍由绘制区 clip 裁掉。
-  function robustRange(pts) {
-    const vals = Array.isArray(pts)
-      ? pts.filter(v => typeof v === "number" && Number.isFinite(v))
-      : [];
+  function robustRange(ring) {
+    const vals = [];
+    if (ring && ring.length) {
+      for (let i = 0; i < ring.length; i++) {
+        const v = ring.valueAt(i);
+        if (Number.isFinite(v)) vals.push(v);
+      }
+    }
     if (!vals.length) return { lo: 0, hi: 1 };
     let lo, hi;
     if (vals.length >= 12) {
@@ -2226,7 +2254,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     const plotH = Math.max(20, cssH - padT - padB);
 
     // 参与绘制：标量通道 + 已勾选波形 + 至少两个采样点
-    const plotted = state.watchList.filter(w => w.plot && !w.composite && (state.waveSeries[w.path] || []).length >= 2);
+    const plotted = state.watchList.filter(w => w.plot && !w.composite && (state.waveRings[w.path]?.length || 0) >= 2);
 
     if (plotted.length === 0) {
       ctx.fillStyle = "#94A3B8";
@@ -2237,8 +2265,10 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     }
 
     // X 轴：按实际采样时间跨度自动铺满（最新一帧贴右边）
-    const tsArr = state.waveTime[plotted[0].path] || [];
-    const spanMs = tsArr.length >= 2 ? Math.max(1, tsArr[tsArr.length - 1] - tsArr[0]) : 0;
+    const tsRing = state.waveRings[plotted[0].path];
+    const spanMs = tsRing && tsRing.length >= 2
+      ? Math.max(1, tsRing.timeAt(tsRing.length - 1) - tsRing.timeAt(0))
+      : 0;
 
     // 垂直网格 + X 轴时间标签（自动：最左端 = 0，向右累计时间，最右侧为最新一帧）
     const xDivs = 4;
@@ -2256,27 +2286,27 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
 
     // 每条通道各自的数值范围：量纲不同（rpm / 电流 / 温度）时互不压缩；离群尖峰不参与量程计算
     const ranges = plotted.map(w => {
-      const { lo, hi } = robustRange(state.waveSeries[w.path]);
+      const { lo, hi } = robustRange(state.waveRings[w.path]);
       return { w, lo, hi };
     });
 
     const drawSeries = (w, yOf) => {
-      const pts = state.waveSeries[w.path];
-      const n = pts.length;
+      const ring = state.waveRings[w.path];
+      const n = ring.length;
       ctx.strokeStyle = w.color;
       ctx.lineWidth = 1.8;
       ctx.lineJoin = "round";
       ctx.beginPath();
       for (let i = 0; i < n; i++) {
         const x = padL + (i / (n - 1)) * plotW;
-        const y = yOf(pts[i]);
+        const y = yOf(ring.valueAt(i));
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       }
       ctx.stroke();
       // 末端点：标出最新采样位置
       ctx.fillStyle = w.color;
       ctx.beginPath();
-      ctx.arc(padL + plotW, yOf(pts[n - 1]), 2.6, 0, Math.PI * 2);
+      ctx.arc(padL + plotW, yOf(ring.lastValue()), 2.6, 0, Math.PI * 2);
       ctx.fill();
     };
 

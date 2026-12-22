@@ -6,7 +6,9 @@ const familyUrl = (id) => new URL(`../data/families/${id}.json`, import.meta.url
 
 let _catalog = [];
 let _catalogPromise = null;
-const _familyCache = new Map();
+// 仅保留当前器件族 JSON：切换芯片族后释放旧族引用，避免多个 140~240 KB 的对象树常驻 V8 堆
+let _currentFamilyId = "";
+let _currentFamilyPromise = null;
 
 export async function loadCatalog() {
   if (!_catalogPromise) {
@@ -22,15 +24,23 @@ export function getCatalog() { return _catalog; }
 
 export async function loadFamily(familyId) {
   const id = familyId || "stm32h7";
-  if (!_familyCache.has(id)) {
-    const p = fetch(familyUrl(id)).then(r => {
-      if (!r.ok) throw new Error(`families/${id}.json HTTP ${r.status}`);
-      return r.json();
-    });
-    _familyCache.set(id, p);
-    try { await p; } catch (e) { _familyCache.delete(id); throw e; }
+  if (_currentFamilyId === id && _currentFamilyPromise) return _currentFamilyPromise;
+
+  const p = fetch(familyUrl(id)).then(r => {
+    if (!r.ok) throw new Error(`families/${id}.json HTTP ${r.status}`);
+    return r.json();
+  });
+  _currentFamilyId = id;
+  _currentFamilyPromise = p;
+  try {
+    return await p;
+  } catch (e) {
+    if (_currentFamilyPromise === p) {
+      _currentFamilyId = "";
+      _currentFamilyPromise = null;
+    }
+    throw e;
   }
-  return _familyCache.get(id);
 }
 
 export const SVD_FAMILY_RULES = [

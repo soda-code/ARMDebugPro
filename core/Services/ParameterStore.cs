@@ -22,6 +22,18 @@ public sealed class ParameterStore
     private readonly string _draftPath;
     private Timer? _draftTimer;
 
+    private const int CurrentDraftSchema = 2;
+    private const string DraftSchemaKey = "__schemaVersion";
+
+    // v2 将高频缓冲默认值收敛为低内存配置；升级旧草稿时仅当值仍等于旧默认值才迁移，
+    // 用户显式改过的值保留，且迁移后随下次保存写入 v2，不再重复迁移。
+    private static readonly Dictionary<string, (object? Legacy, object? Current)> LegacyDefaultMigration = new(StringComparer.Ordinal)
+    {
+        ["recorder.enabled"] = (true, false),
+        ["recorder.ringBufferMinutes"] = (10, 5),
+        ["rtt.maxBufferLines"] = (100000, 15000)
+    };
+
     public event Action<IReadOnlyDictionary<string, object?>>? ParametersChanged;
 
     public ParameterStore(string? draftDirectory = null)
@@ -69,8 +81,8 @@ public sealed class ParameterStore
         Register(new("bus.lowIntrusionMode", "bool", true));
         Register(new("bus.utilizationWarnThreshold", "int", 75, Min: 50, Max: 95));
         Register(new("bus.maxTimeSliceMs", "int", 5, Min: 1, Max: 20));
-        Register(new("recorder.enabled", "bool", true));
-        Register(new("recorder.ringBufferMinutes", "int", 10, Min: 1, Max: 60));
+        Register(new("recorder.enabled", "bool", false));
+        Register(new("recorder.ringBufferMinutes", "int", 5, Min: 1, Max: 60));
 
         // symbols.*
         Register(new("symbols.elfPath", "string", "build/motor_foc.elf"));
@@ -127,7 +139,7 @@ public sealed class ParameterStore
         Register(new("rtt.logLevelFilter", "string", "ALL"));
         Register(new("rtt.regexFilter", "string", ""));
         Register(new("rtt.autoScroll", "bool", true));
-        Register(new("rtt.maxBufferLines", "int", 100000, Min: 1000, Max: 500000));
+        Register(new("rtt.maxBufferLines", "int", 15000, Min: 1000, Max: 100000));
         Register(new("rtt.macros", "array", new[] { "status", "motor start", "motor stop", "pid dump" }));
         Register(new("rtt.pinnedMacros", "array", new[] { "status", "motor stop" }));
 
@@ -380,6 +392,7 @@ public sealed class ParameterStore
         {
             Dictionary<string, object?> snap;
             lock (_gate) snap = new Dictionary<string, object?>(_values);
+            snap[DraftSchemaKey] = CurrentDraftSchema;
             var json = JsonSerializer.Serialize(snap, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(_draftPath, json);
         }
@@ -394,12 +407,25 @@ public sealed class ParameterStore
             var json = File.ReadAllText(_draftPath);
             var map = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json);
             if (map is null) return;
+            int schema = 0;
+            if (map.TryGetValue(DraftSchemaKey, out var schemaEl) && schemaEl.TryGetInt32(out var schemaVal))
+                schema = schemaVal;
             foreach (var (k, je) in map)
             {
+                if (k == DraftSchemaKey) continue;
                 if (_schema.TryGetValue(k, out var meta) && !meta.ReadOnly)
                 {
                     var norm = NormalizeValue(je, meta);
-                    if (ValidateMeta(norm, meta, out _)) _values[k] = norm;
+                    if (ValidateMeta(norm, meta, out _))
+                    {
+                        if (schema < CurrentDraftSchema
+                            && LegacyDefaultMigration.TryGetValue(k, out var migration)
+                            && Equals(norm, migration.Legacy))
+                        {
+                            norm = migration.Current;
+                        }
+                        _values[k] = norm;
+                    }
                 }
             }
         }

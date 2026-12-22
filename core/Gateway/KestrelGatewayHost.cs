@@ -83,6 +83,7 @@ public sealed partial class KestrelGatewayHost : IAsyncDisposable
     private readonly NetTerminalService _net = new();
     private readonly string _bearerToken;
     private readonly string? _sessionDirectory;
+    private readonly string? _staticWebRoot;
     private WebApplication? _app;
     private int _boundPort;
     private long _rttSeq = 1;
@@ -99,7 +100,8 @@ public sealed partial class KestrelGatewayHost : IAsyncDisposable
         SvdDynamicLoader svd,
         FlashProgrammerEngine flash,
         EdgeRuleEngine rules,
-        string? sessionDirectory = null)
+        string? sessionDirectory = null,
+        string? staticWebRoot = null)
     {
         _params = paramStore;
         _arbiter = arbiter;
@@ -108,6 +110,7 @@ public sealed partial class KestrelGatewayHost : IAsyncDisposable
         _flash = flash;
         _rules = rules;
         _sessionDirectory = sessionDirectory;
+        _staticWebRoot = staticWebRoot;
 
         _bearerToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         SeedInitialWatchAndRtt();

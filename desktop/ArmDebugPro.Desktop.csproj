@@ -28,6 +28,12 @@
     <DebugType>none</DebugType>
     <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
     <NoWarn>$(NoWarn);MSB3277</NoWarn>
+
+    <!-- 桌面宿主不是高并发服务：禁用 Server GC 与 VM 保留，配合 runtimeconfig.template.json 的
+         ConserveMemory / HeapHardLimitPercent 降低空载与长稳内存 -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>

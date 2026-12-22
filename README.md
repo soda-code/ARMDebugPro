@@ -45,6 +45,11 @@
 - **核心服务**：ASP.NET Core Kestrel 本地网关（默认仅监听 `127.0.0.1:5080`）、`JLinkBusArbiter` 单通道时间片总线仲裁、`BuildArtifactParserEngine` 多格式编译产物解析、`SvdDynamicLoader`、`FlashProgrammerEngine`、`EdgeRuleEngine`、`ParameterStore`、RTT/串口/网络终端服务
 - **外部接口**：REST `/api/v1/*`、WebSocket `/ws/stream`、MCP `/mcp`
 
+### 运行模式
+
+- **桌面模式（默认）**：直接运行 `ARMDebugPro.exe`，WinForms 无边框宿主 + WebView2 本地界面。
+- **无窗口模式**：`ARMDebugPro.exe --headless` 不启动 WinForms/WebView2，由本地 Kestrel 网关直接托管内嵌前端并提供 API；加 `--open-browser` 时自动用系统默认浏览器打开界面。适合 CI、无桌面环境或需要进一步降低常驻内存的场景。
+
 ### 目录结构
 
 ```text

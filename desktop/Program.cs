@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ArmDebugPro.Core.Gateway;
 using ArmDebugPro.Core.Services;
 
@@ -6,8 +7,14 @@ namespace ArmDebugPro.Desktop;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        if (args.Any(a => string.Equals(a, "--headless", StringComparison.OrdinalIgnoreCase)))
+        {
+            RunHeadless(args);
+            return;
+        }
+
         StartupTrace.Begin();
         ApplicationConfiguration.Initialize();
         StartupTrace.Mark("winforms-initialized");
@@ -31,6 +38,32 @@ internal static class Program
         Application.Run(form);
         StartupTrace.Mark("message-loop-exited");
     }
+
+    /// <summary>
+    /// 无窗口常驻模式：不起 WinForms / WebView2，由 Kestrel 直接托管内嵌前端并提供 API；
+    /// 加 --open-browser 时自动用系统浏览器打开界面（适合 CI、无桌面环境或省内存场景）。
+    /// </summary>
+    private static void RunHeadless(string[] args)
+    {
+        StartupTrace.Begin();
+        var paramStore = new ParameterStore();
+        var webRoot = WebAssets.ExtractToVersionedFolder();
+        using var services = AppServices.Build(paramStore, webRoot);
+        services.Gateway.StartAsync().GetAwaiter().GetResult();
+        StartupTrace.Mark("headless-gateway-started");
+
+        var url = $"http://127.0.0.1:{services.Gateway.Port}/index.html?port={services.Gateway.Port}";
+        if (args.Any(a => string.Equals(a, "--open-browser", StringComparison.OrdinalIgnoreCase)))
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch { /* 无默认浏览器时忽略，API 仍可用 */ }
+        }
+
+        using var stop = new ManualResetEventSlim(false);
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Set(); };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => stop.Set();
+        stop.Wait();
+    }
 }
 
 /// <summary>后台构建的核心服务集合；由 <see cref="MainForm"/> 在关闭时统一释放。</summary>
@@ -47,14 +80,15 @@ internal sealed class AppServices : IDisposable
     public BuildArtifactParserEngine Artifacts { get; }
     public KestrelGatewayHost Gateway { get; }
 
-    public static AppServices Build(ParameterStore paramStore)
+    public static AppServices Build(ParameterStore paramStore, string? staticWebRoot = null)
     {
         var arbiter = new JLinkBusArbiter(paramStore);
         var artifacts = new BuildArtifactParserEngine(paramStore);
         var svd = new SvdDynamicLoader();
         var flash = new FlashProgrammerEngine(paramStore, arbiter);
         var rules = new EdgeRuleEngine();
-        var gateway = new KestrelGatewayHost(paramStore, arbiter, artifacts, svd, flash, rules);
+        var gateway = new KestrelGatewayHost(paramStore, arbiter, artifacts, svd, flash, rules,
+            staticWebRoot: staticWebRoot);
         return new AppServices(arbiter, artifacts, gateway);
     }
 

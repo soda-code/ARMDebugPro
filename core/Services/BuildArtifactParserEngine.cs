@@ -1,4 +1,5 @@
 ﻿using System.Collections.Concurrent;
+using System.Runtime;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -30,9 +31,10 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
 
         try
         {
-            var bytes = File.ReadAllBytes(filePath);
-            var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
             var ext = Path.GetExtension(filePath).ToLowerInvariant();
+            long fileSize = new FileInfo(filePath).Length;
+            // 流式计算 SHA-256，不再为哈希把整个镜像一次性读入 LOH
+            var sha = ComputeFileSha256(filePath);
 
             // 未显式指定 map 时自动匹配同目录同名 .map（前端"选镜像即带 map"的兜底）
             if (string.IsNullOrWhiteSpace(mapPath) && ext is ".elf" or ".axf" or ".out")
@@ -46,24 +48,24 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
 
             if (ext is ".elf" or ".axf" or ".out" or ".flm")
             {
-                (summary, symbols) = ParseElf(filePath, bytes, sha);
+                (summary, symbols) = ParseElf(filePath, sha);
             }
             else if (ext == ".map")
             {
-                (summary, symbols) = ParseMapFile(filePath, Encoding.UTF8.GetString(bytes), sha);
+                (summary, symbols) = ParseMapFile(filePath, File.ReadAllText(filePath, Encoding.UTF8), sha);
             }
             else if (ext is ".hex" or ".ihex")
             {
-                (summary, symbols) = ParseIntelHex(filePath, Encoding.UTF8.GetString(bytes), sha);
+                (summary, symbols) = ParseIntelHex(filePath, File.ReadAllText(filePath, Encoding.UTF8), sha);
             }
             else if (ext is ".s19" or ".s28" or ".s37" or ".srec" or ".mot")
             {
-                (summary, symbols) = ParseSrec(filePath, Encoding.UTF8.GetString(bytes), sha);
+                (summary, symbols) = ParseSrec(filePath, File.ReadAllText(filePath, Encoding.UTF8), sha);
             }
             else if (ext == ".bin")
             {
                 ulong addr = baseAddress ?? 0x08000000UL;
-                var seg = new ArtifactSegment(".bin", addr, addr, (ulong)bytes.Length, "AX", ComputeCrc32(bytes), RouteAddress(addr));
+                var seg = new ArtifactSegment(".bin", addr, addr, (ulong)fileSize, "AX", ComputeFileCrc32(filePath), RouteAddress(addr));
                 summary = new ArtifactSummary(filePath, "BIN", "Raw Binary", "ARM32", "Little-Endian", "None", sha, null, 0, 0,
                     seg.RouteTarget == "InternalFlash" ? seg.Size : 0, 0, false, DateTimeOffset.UtcNow, new() { seg });
                 symbols = new();
@@ -110,6 +112,7 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
             }
 
             SetupHotReloadWatcher(filePath, coreIndex);
+            CompactLargeObjectHeapAfterLargeParse(fileSize);
             return (true, summary, null, null);
         }
         catch (Exception ex)
@@ -267,16 +270,46 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
         return Encoding.ASCII.GetString(data, offset, end - offset);
     }
 
-    private static uint ComputeCrc32(ReadOnlySpan<byte> bytes)
+    private static string ComputeFileSha256(string path)
     {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
+        return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+    }
+
+    private static uint ComputeFileCrc32(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
         uint crc = 0xFFFFFFFFu;
+        var buffer = new byte[64 * 1024];
+        int read;
+        while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+            crc = UpdateCrc32(crc, buffer.AsSpan(0, read));
+        return ~crc;
+    }
+
+    private static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> bytes)
+    {
         foreach (var b in bytes)
         {
             crc ^= b;
             for (int i = 0; i < 8; i++)
                 crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
         }
-        return ~crc;
+        return crc;
+    }
+
+    private static uint ComputeCrc32(ReadOnlySpan<byte> bytes) => ~UpdateCrc32(0xFFFFFFFFu, bytes);
+
+    /// <summary>大镜像解析完成后释放临时 LOH 对象并压缩大对象堆，避免峰值内存长期滞留。</summary>
+    private static void CompactLargeObjectHeapAfterLargeParse(long fileSize)
+    {
+        if (fileSize <= 8 * 1024 * 1024) return;
+        try
+        {
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
+        catch { /* 压缩失败不影响解析结果 */ }
     }
 
     public void Dispose() => _watcher?.Dispose();

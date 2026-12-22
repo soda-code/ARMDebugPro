@@ -13,6 +13,8 @@ internal sealed class MainForm : Form
     private readonly Task<AppServices> _servicesTask;
     private readonly WebView2 _webView;
     private AppServices? _services;
+    private bool _webViewSuspended;
+    private bool _suspendInFlight;
 
     private const int WM_GETMINMAXINFO = 0x0024;
     private const int WM_NCCALCSIZE = 0x0083;
@@ -139,6 +141,63 @@ internal sealed class MainForm : Form
     {
         base.OnResize(e);
         if (!_nativeRounding) ApplyRoundedRegion();
+        SyncWebViewSuspension();
+    }
+
+    /// <summary>
+    /// 最小化时挂起 WebView2 渲染进程（Chromium 会自动释放大部分渲染内存），恢复窗口时再唤醒；
+    /// Kestrel 网关与探针采样留在后台进程，不受影响。
+    /// </summary>
+    private void SyncWebViewSuspension()
+    {
+        // 构造函数设置 MinimumSize 时就会触发一次 OnResize，此时 _webView 尚未初始化
+        if (_webView is null || _webView.IsDisposed) return;
+        var core = _webView.CoreWebView2;
+        if (core is null) return;
+
+        if (WindowState == FormWindowState.Minimized)
+        {
+            if (_suspendInFlight || _webViewSuspended || core.IsSuspended) return;
+            // TrySuspendAsync 要求 CoreWebView2Controller.IsVisible=false；WinForms 仅最小化父窗体时
+            // 不会自动更新控制器可见性，故先隐藏控件，再挂起渲染进程。
+            _webViewSuspended = true;
+            _suspendInFlight = true;
+            if (_webView.Visible) _webView.Visible = false;
+            StartupTrace.Mark("webview-suspend-request");
+            _ = SuspendWebViewAsync(core);
+        }
+        else if (_webViewSuspended || !_webView.Visible)
+        {
+            _webViewSuspended = false;
+            if (!_webView.Visible) _webView.Visible = true;
+            StartupTrace.Mark("webview-resume");
+            try { core.Resume(); } catch { /* 忽略已恢复/正在销毁的竞态 */ }
+        }
+    }
+
+    private async Task SuspendWebViewAsync(CoreWebView2 core)
+    {
+        try
+        {
+            bool suspended = await core.TrySuspendAsync();
+            StartupTrace.Mark($"webview-suspend-result:{suspended}");
+            // 等待期间若窗口已恢复，立即唤醒，避免界面停在挂起态
+            if (IsDisposed || WindowState != FormWindowState.Minimized)
+            {
+                _webViewSuspended = false;
+                if (!_webView.Visible && !_webView.IsDisposed) _webView.Visible = true;
+                try { core.Resume(); } catch { /* ignore */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            // 并发导航或已挂起状态下的失败不影响窗口正常使用；保持隐藏直至恢复窗口时统一唤醒
+            StartupTrace.Mark($"webview-suspend-error:{ex.GetType().Name}:{ex.Message}");
+        }
+        finally
+        {
+            _suspendInFlight = false;
+        }
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -236,10 +295,23 @@ internal sealed class MainForm : Form
     {
         try
         {
-            // 三条重活并行：界面资源写盘、Chromium 环境创建、后台服务（J-Link DLL + 网关）构建
+            // 三条重活并行：界面资源写盘、Chromium 环境创建、后台服务（J-Link DLL + 网关）构建。
+            // 离线本地工具不需要 SmartScreen、翻译、扩展与后台联网，限制渲染进程数并关闭扩展进一步压降常驻内存。
             var webDirTask = Task.Run(WebAssets.ExtractToVersionedFolder);
+            var envOptions = new CoreWebView2EnvironmentOptions(
+                additionalBrowserArguments:
+                    "--disable-features=msSmartScreenProtection,TranslateUI " +
+                    "--disable-background-networking " +
+                    "--disable-extensions " +
+                    "--disable-gpu " +
+                    "--renderer-process-limit=1")
+            {
+                AreBrowserExtensionsEnabled = false
+            };
             var env = await CoreWebView2Environment.CreateAsync(
-                userDataFolder: Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ARMDebugPro", "webview2-data"));
+                browserExecutableFolder: null,
+                userDataFolder: Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ARMDebugPro", "webview2-data"),
+                options: envOptions);
             StartupTrace.Mark("webview2-env-ready");
 
             await _webView.EnsureCoreWebView2Async(env);
@@ -263,6 +335,7 @@ internal sealed class MainForm : Form
 
             _webView.Source = new Uri($"{KestrelGatewayHost.LocalUiOrigin}/index.html?port={_services.Gateway.Port}");
             StartupTrace.Mark("navigation-requested");
+            SyncWebViewSuspension();
         }
         catch (WebView2RuntimeNotFoundException)
         {

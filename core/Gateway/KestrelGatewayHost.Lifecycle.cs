@@ -16,6 +16,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 
 namespace ArmDebugPro.Core.Gateway;
@@ -35,15 +36,23 @@ public sealed partial class KestrelGatewayHost
             var app = builder.Build();
             try
             {
+                // --headless 模式由网关直接托管内嵌前端静态资源；WebView2 模式仍由虚拟主机提供
+                if (!string.IsNullOrWhiteSpace(_staticWebRoot) && Directory.Exists(_staticWebRoot))
+                {
+                    var provider = new PhysicalFileProvider(_staticWebRoot);
+                    app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = provider });
+                    app.UseStaticFiles(new StaticFileOptions { FileProvider = provider });
+                }
+
                 app.UseWebSockets();
 
-                // Security middleware: Block cross-site Origin (allow embedded WebView2 virtual host) & enforce Bearer Token
+                // Security middleware: Block cross-site Origin (allow embedded WebView2 virtual host & headless same-origin) & enforce Bearer Token
                 app.Use(async (ctx, next) =>
                 {
                     var origin = ctx.Request.Headers.Origin.ToString();
                     if (!string.IsNullOrEmpty(origin))
                     {
-                        if (origin.Equals(LocalUiOrigin, StringComparison.OrdinalIgnoreCase))
+                        if (IsTrustedUiOrigin(origin))
                         {
                             ctx.Response.Headers.AccessControlAllowOrigin = origin;
                             ctx.Response.Headers.AccessControlAllowHeaders = "Authorization, Content-Type, X-ArmDebug-LocalUI";
@@ -64,7 +73,7 @@ public sealed partial class KestrelGatewayHost
                     }
 
                     bool isLocalUi = ctx.Request.Headers.ContainsKey("X-ArmDebug-LocalUI") ||
-                                     origin.Equals(LocalUiOrigin, StringComparison.OrdinalIgnoreCase);
+                                     IsTrustedUiOrigin(origin);
 
                     if (!isLocalUi && ctx.Request.Path.StartsWithSegments("/api"))
                     {
@@ -120,6 +129,18 @@ public sealed partial class KestrelGatewayHost
         // 启动即恢复上次的编译产物：符号表在连接前就绪，变量监控/符号搜索无需用户再点一次。
         // 大 ELF 的 DWARF 解析可能耗时数百毫秒到数秒，放到后台线程，避免阻塞网关就绪与首屏。
         _ = Task.Run(AutoLoadSavedArtifacts);
+    }
+
+    /// <summary>内嵌 WebView2 虚拟主机，或 headless 模式下与网关同端口的前端页面 Origin。</summary>
+    private bool IsTrustedUiOrigin(string origin)
+    {
+        if (origin.Equals(LocalUiOrigin, StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.IsNullOrWhiteSpace(_staticWebRoot) || _boundPort <= 0) return false;
+        return Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+            && uri.Scheme == Uri.UriSchemeHttp
+            && uri.Port == _boundPort
+            && (uri.Host.Equals("127.0.0.1", StringComparison.Ordinal) ||
+                uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
