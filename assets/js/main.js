@@ -53,6 +53,10 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     waveSeries: {},
     // 与 waveSeries 一一对应的采样时刻（ms），供波形 X 轴自动时间窗使用
     waveTime: {},
+    // 每个波形通道当前绑定的符号地址：地址变化（重载产物/换工程）时自动丢弃旧历史
+    waveAddr: {},
+    // 连续多帧落到全新量级（目标复位 / 量纲突变）的候选计数：确认后重建该通道波形量程
+    waveShift: {},
     symbolsCatalog: [],
     // 编译产物（.elf/.map）加载与解析：入口为「变量波形」页工具栏按钮菜单
     artifactSummary: null,
@@ -343,6 +347,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     const firstP = state.svdPeripherals[0];
     state.svdSelectedPeriph = firstP ? firstP.name : "";
     state.svdSelectedReg = firstP && firstP.regs && firstP.regs[0] ? firstP.regs[0].name : "";
+    resetAllWaveHistory();
 
     document.getElementById("lblProbeSummary").textContent = state.connected
       ? `J-Link · ${state.iface} ${(state.speedKhz / 1000).toFixed(state.speedKhz % 1000 ? 1 : 0)}MHz`
@@ -1005,6 +1010,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       if (isWatched(entry.path)) { toast(`${entry.path} 已在监控列表`); return; }
 
       const autoPlot = pop.querySelector("#symAutoPlot").checked;
+      resetWaveHistory(entry.path);
       state.watchList.push(makeWatchItem(entry, autoPlot, SYM_COLORS[state.watchList.length % SYM_COLORS.length]));
       document.getElementById("badgeWatch").textContent = state.watchList.length;
       renderList();
@@ -1657,6 +1663,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       if (res && res.ok && res.data) {
         state.artifactSummary = res.data;
         state.artifactError = "";
+        resetAllWaveHistory();
         markRefresh("artifact", `${res.data.symbolCount} 符号`, { detail: `${res.data.format} · ${path}` });
         closePopovers();
         toast(`已自动解析 ${res.data.symbolCount} 个符号 (${res.data.format})`);
@@ -1789,7 +1796,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
         </select>
         <span class="tele-pill mono">⚡ 采样中</span>
       </div>
-      <div class="card-body" id="watchBody">
+      <div class="card-body" id="watchBody"${state.watchView === "Table" ? "" : ` style="overflow:hidden;"`}>
         ${state.watchView === "Table" ? `
           <table class="grid compact">
             <thead><tr><th>通道</th><th>符号路径 (DWARF / MAP)</th><th>来源</th><th>权限</th><th>地址</th><th>类型</th><th>实时值</th><th style="width:52px;">曲线</th><th>操作</th></tr></thead>
@@ -1832,7 +1839,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
                 </tr>` : ""}`).join("")}
             </tbody>
           </table>` : `
-          <div style="padding:10px 14px;display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start;border-bottom:1px solid var(--border);background:#FAFBFD;max-height:172px;overflow:auto;">
+          <div style="flex:0 0 auto;padding:10px 14px;display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start;border-bottom:1px solid var(--border);background:#FAFBFD;max-height:172px;overflow:auto;">
             ${state.watchList.map((w, i) => `
               <div style="display:flex;flex-direction:column;gap:3px;min-width:0;max-width:260px;">
                 <div style="display:flex;align-items:center;gap:4px;">
@@ -1847,7 +1854,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
                 </div>` : ""}
               </div>`).join("")}
           </div>
-          <div style="flex:1;position:relative;padding:12px;">
+          <div style="flex:1 1 0%;min-height:0;min-width:0;position:relative;padding:12px;overflow:hidden;">
             <canvas id="waveCanvas" style="width:100%;height:100%;display:block;"></canvas>
           </div>`}
       </div>
@@ -1860,7 +1867,8 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     card.querySelector("#btnSymSearch").onclick = (e) => openSymbolSearchPopover(e.currentTarget);
     card.querySelector("#btnArtMenu").onclick = (e) => openArtifactMenu(e.currentTarget);
     card.querySelectorAll("[data-delw]").forEach(b => b.onclick = () => {
-      state.watchList.splice(+b.dataset.delw, 1);
+      const removed = state.watchList.splice(+b.dataset.delw, 1)[0];
+      if (removed) resetWaveHistory(removed.path);
       document.getElementById("badgeWatch").textContent = state.watchList.length;
       renderPage();
     });
@@ -1898,6 +1906,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       const w = state.watchList[+chk.dataset.plot];
       if (!w) return;
       w.plot = chk.checked;
+      resetWaveHistory(w.path);
       syncPlotState(w);
     });
 
@@ -1905,6 +1914,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       const w = state.watchList[+b.dataset.togplot];
       if (!w) return;
       w.plot = !w.plot;
+      resetWaveHistory(w.path);
       renderPage();
       syncPlotState(w);
     });
@@ -1978,7 +1988,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
           patchCoreRegsDom();
         }
       }
-      if (!connected) { state.waveSeries = {}; state.waveTime = {}; }
+      if (!connected) resetAllWaveHistory();
       if (changed) {
         updateCoreUi();
         if (state.page === "watch") renderPage();
@@ -1993,6 +2003,74 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
   let lastRttMs = 0;
   let lastTimingAt = 0;
   let snapDrops = 0;
+
+  function resetWaveHistory(path) {
+    if (!path) return;
+    delete state.waveSeries[path];
+    delete state.waveTime[path];
+    delete state.waveAddr[path];
+    delete state.waveShift[path];
+  }
+
+  function resetAllWaveHistory() {
+    state.waveSeries = {};
+    state.waveTime = {};
+    state.waveAddr = {};
+    state.waveShift = {};
+  }
+
+  // 新样本相对既有量级是否已“换了一个世界”（如计数器复位 50M→25k、档位/单位突变）
+  function isWaveRegimeShift(v, lo, hi, mag) {
+    const span = hi - lo;
+    const margin = Math.max(span * 4, mag * 2, 1);
+    if (v < lo - margin || v > hi + margin) return true;
+    if (lo > 0 && v >= 0 && v < lo * 0.25 && (lo - v) > lo * 0.5) return true;
+    return false;
+  }
+
+  // 追加一个有效采样；单帧异常样本留给 robustRange 裁剪，连续 3 帧落入新量级则丢弃旧历史
+  function pushWaveSample(w, value) {
+    if (state.waveAddr[w.path] !== w.address) {
+      resetWaveHistory(w.path);
+      state.waveAddr[w.path] = w.address;
+    }
+    let series = state.waveSeries[w.path];
+    let times = state.waveTime[w.path];
+    if (!series) {
+      series = state.waveSeries[w.path] = [];
+      times = state.waveTime[w.path] = [];
+    }
+    if (series.length >= 8) {
+      let shift = state.waveShift[w.path];
+      let far = false;
+      if (shift && shift.count > 0) {
+        far = isWaveRegimeShift(value, shift.lo, shift.hi, shift.mag);
+      } else {
+        const recent = series.slice(-16);
+        let lo = Infinity, hi = -Infinity;
+        for (const x of recent) { if (x < lo) lo = x; if (x > hi) hi = x; }
+        const mag = Math.max(Math.abs(lo), Math.abs(hi), 1);
+        if (isWaveRegimeShift(value, lo, hi, mag)) {
+          shift = state.waveShift[w.path] = { count: 0, lo, hi, mag };
+          far = true;
+        }
+      }
+      if (far) {
+        shift.count += 1;
+        if (shift.count >= 3) {
+          series.length = 0;
+          times.length = 0;
+          delete state.waveShift[w.path];
+        }
+      } else if (shift) {
+        delete state.waveShift[w.path];
+      }
+    }
+    series.push(value);
+    times.push(Date.now());
+    if (series.length > 240) series.shift();
+    if (times.length > 240) times.shift();
+  }
 
   // 采样时序自检：前端往返 RTT + 后端读取/解码耗时，每 2s 刷新一次
   async function refreshWatchTiming() {
@@ -2056,14 +2134,10 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
         const pill = document.getElementById(`wpil-${i}`);
         if (pill) pill.textContent = w.composite ? `${w.fields.length} 个成员` : w.display;
 
-        // 只有标量通道进波形；Y 轴按合并量程绘制，X 轴按采样时间自动铺满
-        if (w.plot && !w.composite && typeof r.value === "number") {
-          const series = state.waveSeries[w.path] || (state.waveSeries[w.path] = []);
-          const times = state.waveTime[w.path] || (state.waveTime[w.path] = []);
-          series.push(r.value);
-          times.push(Date.now());
-          if (series.length > 240) series.shift();
-          if (times.length > 240) times.shift();
+        // 只有有效标量通道进波形；地址变化/量级突变时重建历史，避免旧工程数据或复位前大值压缩实时波形
+        if (w.plot && !w.composite && r.valid !== false
+            && typeof r.value === "number" && Number.isFinite(r.value)) {
+          pushWaveSample(w, r.value);
         }
       });
       if (state.page === "watch" && state.watchView !== "Table") drawWaveform();
@@ -2095,6 +2169,31 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     if (ms < 1000) return Math.round(ms) + "ms";
     if (ms < 60000) return (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + "s";
     return (ms / 60000).toFixed(1) + "m";
+  }
+
+  // 波形 Y 轴量程：样本足够多时剔除首尾极端离群点（例如单次误读尖峰或旧量纲残留的旧样本），
+  // 避免少数异常值把整幅实时波形压成贴边直线；被剔除的尖峰仍由绘制区 clip 裁掉。
+  function robustRange(pts) {
+    const vals = Array.isArray(pts)
+      ? pts.filter(v => typeof v === "number" && Number.isFinite(v))
+      : [];
+    if (!vals.length) return { lo: 0, hi: 1 };
+    let lo, hi;
+    if (vals.length >= 12) {
+      const sorted = vals.slice().sort((a, b) => a - b);
+      const trim = sorted.length >= 60 ? 2 : 1;
+      lo = sorted[trim];
+      hi = sorted[sorted.length - 1 - trim];
+    } else {
+      lo = Math.min.apply(null, vals);
+      hi = Math.max.apply(null, vals);
+    }
+    if (lo === hi) {
+      const d = Math.abs(lo) || 1;
+      lo -= d * 0.5;
+      hi += d * 0.5;
+    }
+    return { lo, hi };
   }
 
   function drawWaveform() {
@@ -2148,12 +2247,9 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       else if (spanMs >= 1) ctx.fillText(fmtDur(elapsed), x, padT + plotH + 7);
     }
 
-    // 每条通道各自的数值范围：量纲不同（rpm / 电流 / 温度）时互不压缩
+    // 每条通道各自的数值范围：量纲不同（rpm / 电流 / 温度）时互不压缩；离群尖峰不参与量程计算
     const ranges = plotted.map(w => {
-      const pts = state.waveSeries[w.path];
-      let lo = pts[0], hi = pts[0];
-      for (const v of pts) { if (v < lo) lo = v; if (v > hi) hi = v; }
-      if (lo === hi) { const d = Math.abs(lo) || 1; lo -= d * 0.5; hi += d * 0.5; }
+      const { lo, hi } = robustRange(state.waveSeries[w.path]);
       return { w, lo, hi };
     });
 

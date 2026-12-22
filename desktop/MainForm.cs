@@ -14,11 +14,48 @@ internal sealed class MainForm : Form
     private readonly WebView2 _webView;
     private AppServices? _services;
 
+    private const int WM_GETMINMAXINFO = 0x0024;
     private const int WM_NCCALCSIZE = 0x0083;
     private const int WM_NCLBUTTONDOWN = 0x00A1;
     private const int HT_CAPTION = 0x0002;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     private const int DWMWCP_ROUND = 2;
+    private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
 
     /// <summary>窗口四角圆角半径（DIP，按屏幕 DPI 缩放后使用）。</summary>
     private const int CornerRadiusDip = 10;
@@ -48,6 +85,15 @@ internal sealed class MainForm : Form
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
 
     public MainForm(Task<AppServices> servicesTask)
     {
@@ -148,7 +194,38 @@ internal sealed class MainForm : Form
     {
         if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
         {
-            // 去除原生标题栏，保留 WS_THICKFRAME 缩放与 Win11 Snap Layouts
+            // 去除原生标题栏，保留 WS_THICKFRAME 缩放与 Win11 Snap Layouts。
+            // 最大化时系统会把窗口外框向屏幕外扩出不可见缩放边框；若不把客户区重新对齐到工作区，
+            // WebView 会多出约 8px 并压到任务栏/屏幕边缘下（右上角关闭按钮、底部状态栏被遮挡）。
+            if (IsZoomed(Handle) || WindowState == FormWindowState.Maximized)
+            {
+                IntPtr hMon = MonitorFromWindow(Handle, MONITOR_DEFAULTTONEAREST);
+                var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                if (hMon != IntPtr.Zero && GetMonitorInfo(hMon, ref info))
+                {
+                    RECT rc = info.rcWork;
+                    Marshal.StructureToPtr(rc, m.LParam, false);
+                }
+            }
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        if (m.Msg == WM_GETMINMAXINFO && m.LParam != IntPtr.Zero)
+        {
+            // 无边框窗口默认最大化会按“工作区 + 不可见缩放边框”撑出屏幕，导致右侧关闭按钮与底部状态栏
+            // 被屏幕边缘 / 任务栏遮挡；这里把最大化范围严格限制在当前显示器的工作区内。
+            var mmi = Marshal.PtrToStructure<MINMAXINFO>(m.LParam);
+            IntPtr hMon = MonitorFromWindow(Handle, MONITOR_DEFAULTTONEAREST);
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (hMon != IntPtr.Zero && GetMonitorInfo(hMon, ref info))
+            {
+                RECT work = info.rcWork;
+                mmi.ptMaxPosition.X = work.Left - info.rcMonitor.Left;
+                mmi.ptMaxPosition.Y = work.Top - info.rcMonitor.Top;
+                mmi.ptMaxSize.X = work.Right - work.Left;
+                mmi.ptMaxSize.Y = work.Bottom - work.Top;
+                Marshal.StructureToPtr(mmi, m.LParam, false);
+            }
             m.Result = IntPtr.Zero;
             return;
         }
