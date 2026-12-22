@@ -12,6 +12,15 @@ public sealed record WatchReadBatch(ulong Start, ulong End, IReadOnlyList<WatchR
 /// </summary>
 public static class WatchReadCoalescer
 {
+    /// <summary>单次合并读取块的最大字节数，避免一次分配/读取过大内存块。</summary>
+    public const int DefaultMaxChunkBytes = 4096;
+
+    /// <summary>允许的最大地址间隙上限，与 symbols.coalesceGapBytes 的参数范围一致。</summary>
+    public const int MaxGapBytes = 1024;
+
+    private const int MaxAllowedChunkBytes = 1 << 20;
+    private const int MemoryRegionShift = 29; // 按 512 MB 划分内存区域，避免把 SRAM 与外设寄存器合并读取
+
     public static int ItemExtent(WatchedSymbolItem item)
         => Math.Clamp(item.ByteSize > 0 ? item.ByteSize : MemoryValueDecoder.TotalSize(item.DataType, 4), 1, 65536);
 
@@ -34,25 +43,39 @@ public static class WatchReadCoalescer
         return (start, end);
     }
 
-    public static List<WatchReadBatch> Coalesce(IEnumerable<WatchReadSpan> spans, int gapBytes)
+    public static List<WatchReadBatch> Coalesce(
+        IEnumerable<WatchReadSpan> spans,
+        int gapBytes,
+        int maxChunkBytes = DefaultMaxChunkBytes)
     {
-        int gap = Math.Clamp(gapBytes, 0, 1024);
-        var ordered = spans.OrderBy(s => s.Start).ThenBy(s => s.End).ToList();
+        int gap = Math.Clamp(gapBytes, 0, MaxGapBytes);
+        int maxLen = Math.Clamp(maxChunkBytes, 1, MaxAllowedChunkBytes);
+        var ordered = spans
+            .Where(s => s.End > s.Start)
+            .OrderBy(s => s.Start)
+            .ThenBy(s => s.End)
+            .ToList();
         var batches = new List<WatchReadBatch>();
 
         foreach (var span in ordered)
         {
-            if (batches.Count > 0 &&
-                span.Start <= batches[^1].End + (uint)gap)
+            if (batches.Count > 0)
             {
                 var last = batches[^1];
-                var merged = last.Spans.Append(span).ToList();
-                batches[^1] = new WatchReadBatch(last.Start, Math.Max(last.End, span.End), merged);
+                bool closeEnough = span.Start <= last.End || span.Start - last.End <= (ulong)gap;
+                bool sameMemoryRegion = (span.Start >> MemoryRegionShift) == (last.Start >> MemoryRegionShift);
+                ulong mergedEnd = Math.Max(last.End, span.End);
+                bool withinMaxChunk = mergedEnd >= last.Start && mergedEnd - last.Start <= (ulong)maxLen;
+
+                if (closeEnough && sameMemoryRegion && withinMaxChunk)
+                {
+                    var merged = last.Spans.Append(span).ToList();
+                    batches[^1] = new WatchReadBatch(last.Start, mergedEnd, merged);
+                    continue;
+                }
             }
-            else
-            {
-                batches.Add(new WatchReadBatch(span.Start, span.End, new[] { span }));
-            }
+
+            batches.Add(new WatchReadBatch(span.Start, span.End, new[] { span }));
         }
 
         return batches;

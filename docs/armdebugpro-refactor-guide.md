@@ -12,7 +12,7 @@
 | 归档内含 `core/obj/`、`desktop/obj/` | 两者均在 `.gitignore` 中，未跟踪 | 无需 `git rm`；`scripts/build.ps1` 已加 `dotnet clean` |
 | `KestrelGatewayHost.cs` 75.3 KB / `IProbeBackend.cs` 28.9 KB / `BuildArtifactParserEngine.cs` 28.1 KB | `KestrelGatewayHost.cs` 已缩至 6.6 KB（Domain Endpoints + Session/Lifecycle/Helpers partial）；探针拆为接口模型 + `JLinkProbeBackend` + `JLinkBusArbiter`；解析器拆为模型/接口 + ELF/MAP/HEX partial | P1 后端拆分完成（v4.35 / v4.37） |
 | `app.js` 156.8 KB / `data.js` 159.6 KB 全局脚本 | 已迁移为 `assets/js/` 原生 ES Modules；器件库拆为 `assets/data/catalog.json` + `assets/data/families/*.json`，选中器件族后异步加载并缓存；`WebAssets` 通配资源归一化释放 | P1 前端模块化与 JSON 按需加载完成（v4.37）；轮询迁至 `/ws/stream` 留待后续 |
-| 无测试工程 | 已建 `tests/ArmDebugPro.Core.Tests`（xUnit，28 项测试，含 `GatewaySecurityTests`）与 GitHub Actions CI | P2 单元测试/安全回归完成（v4.34 / v4.36） |
+| 无测试工程 | 已建 `tests/ArmDebugPro.Core.Tests`（xUnit，35 项测试，含 `GatewaySecurityTests`、动态端口回退与合并读取边界测试）与 GitHub Actions CI | P2 单元测试/安全回归完成（v4.34 / v4.36 / v4.38） |
 | 打包 `*.zip` 未忽略 | 属实（工作区有 `ARMDebugPro.zip`） | `.gitignore` 已补 `*.zip` / `*.7z` / `*.tar.gz` |
 | 规格文档单文件 137 KB 且口径冲突 | 已拆分为 `spec-ui.md` / `devices.md` / `spec-api.md` / `CHANGELOG.md`，原文件保留为索引；7 处冲突已校准 | P0 文档规范化完成（v4.36） |
 
@@ -157,9 +157,9 @@ assets/
 - [x] 为 Kestrel 网关增加 `127.0.0.1` 绑定限制与会话 Token 鉴权
 - [x] 增加网关动态空闲端口回退与 `session.json` 原子写入
 - [x] 将读取速率迁入 `ParameterStore.watch.pollIntervalMs`（兼容旧 localStorage 一次性迁移）
-- [x] 在变量快照中落地相邻地址合并批量读取（`WatchReadCoalescer`）
+- [x] 在变量快照中落地相邻地址合并批量读取（`WatchReadCoalescer`，单块上限 `4096 B`、不跨 512MB 内存区，前端周期估算同步同规则）
 - [x] `session.json` 临时文件原子替换并收紧 Windows ACL（仅当前用户与 SYSTEM）
-- [x] 新增 `GatewaySecurityTests`（ReadOnly 写接口 403 / 无 Token 401 / 跨站 Origin 403 / session ACL）
+- [x] 新增 `GatewaySecurityTests`（ReadOnly 写接口 403（含 `.flm` 路径修改）/ 无 Token 401 / 跨站 Origin 403 / session ACL / 端口占用动态回退）
 - [x] `/api/v1/system/status` 暴露合并读取统计，`watchReadEstimate()` 改按合并批次数计算周期下限
 - [x] 规格文档拆分为 `spec-ui.md` / `devices.md` / `spec-api.md` / `CHANGELOG.md` 并校准 7 处口径冲突
 - [x] 新增 `.github/workflows/release.yml`（`v*` 标签自动发布 `ARMDebugPro.exe` 与 `ARMDebugPro.exe.sha256`）

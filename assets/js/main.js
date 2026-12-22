@@ -143,6 +143,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
   // 读取周期预设（ms）：1 ms(1 kHz) … 1000 ms(1 Hz)
   const RATE_PRESETS = [1000, 500, 200, 120, 100, 50, 20, 10, 5, 2, 1];
   const COALESCE_GAP_BYTES_DEFAULT = 64;
+  const COALESCE_MAX_CHUNK_BYTES = 4096;
 
   function loadLegacyReadIntervalMs() {
     try {
@@ -157,7 +158,8 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     try { window.localStorage.removeItem(READ_INTERVAL_LEGACY_KEY); } catch { }
   }
 
-  // 前端按后端同一规则（地址升序 + gap 合并）预估批次数；实际快照后改用 watch/timing 的合并批次数。
+  // 前端按后端同一规则（地址升序 + gap、合并块 ≤ 4096 B、不跨 512MB 内存区）预估批次数；
+  // 实际快照后改用 watch/timing 的合并批次数。
   function estimateWatchBatchCount(items, gapBytes) {
     const list = Array.isArray(items) ? items : [];
     if (!list.length) return 1;
@@ -172,13 +174,18 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     if (!ranges.length) return 1;
     ranges.sort((a, b) => a.start - b.start);
     let batches = 1;
+    let batchStart = ranges[0].start;
     let end = ranges[0].end;
     for (let i = 1; i < ranges.length; i++) {
-      if (ranges[i].start <= end + gap) {
-        end = Math.max(end, ranges[i].end);
+      const r = ranges[i];
+      const sameRegion = (r.start >>> 29) === (batchStart >>> 29);
+      const mergedEnd = Math.max(end, r.end);
+      if (sameRegion && r.start <= end + gap && mergedEnd - batchStart <= COALESCE_MAX_CHUNK_BYTES) {
+        end = mergedEnd;
       } else {
         batches++;
-        end = ranges[i].end;
+        batchStart = r.start;
+        end = r.end;
       }
     }
     return batches;

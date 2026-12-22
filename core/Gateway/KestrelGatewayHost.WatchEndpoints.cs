@@ -154,7 +154,8 @@ public sealed partial class KestrelGatewayHost
             int gapBytes = Math.Clamp(_params.Get("symbols.coalesceGapBytes", 64), 0, 1024);
             int batchCount = 0;
 
-            // 按内核分组后按地址排序合并相邻区间，一次 JLINKARM_ReadMem 读取多个变量，减少 USB/主机往返。
+            // 按内核分组后按地址排序合并相邻区间，一次 JLINKARM_ReadMem 读取多个变量，减少 USB/主机往返；
+            // 合并块限制在 4096 B 以内且不跨 512MB 内存区域，避免误触发外设读清或分配过大缓冲。
             foreach (var coreGroup in items.GroupBy(w => w.CoreIndex))
             {
                 var spans = coreGroup.Select(w =>
@@ -162,7 +163,7 @@ public sealed partial class KestrelGatewayHost
                     var (start, end) = WatchReadCoalescer.ItemRange(w);
                     return new WatchReadSpan(start, end, w);
                 }).ToList();
-                var batches = WatchReadCoalescer.Coalesce(spans, gapBytes);
+                var batches = WatchReadCoalescer.Coalesce(spans, gapBytes, WatchReadCoalescer.DefaultMaxChunkBytes);
                 batchCount += batches.Count;
 
                 foreach (var batch in batches)

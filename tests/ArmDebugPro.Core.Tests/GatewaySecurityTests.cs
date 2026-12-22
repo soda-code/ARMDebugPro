@@ -30,6 +30,7 @@ public sealed class GatewaySecurityTests : IClassFixture<GatewaySecurityTests.Ga
             (HttpMethod.Post, "/api/v1/flash/erase", "{}"),
             (HttpMethod.Post, "/api/v1/watch/write", """{"path":"g_motor.state","value":"1"}"""),
             (HttpMethod.Patch, "/api/v1/params", """{"updates":{"probe.speedKhz":1000}}"""),
+            (HttpMethod.Patch, "/api/v1/params", """{"updates":{"flash.external.algoFlmPath":"C:\\evil.flm"}}"""),
         };
 
         foreach (var (method, path, body) in cases)
@@ -83,6 +84,53 @@ public sealed class GatewaySecurityTests : IClassFixture<GatewaySecurityTests.Ga
         Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
         using var doc = JsonDocument.Parse(json);
         Assert.Equal(ErrorCodes.SecurityModeRestricted, doc.RootElement.GetProperty("error").GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task OccupiedPreferredPort_FallsBackToFreePort_AndWritesActualEndpoint()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "armdebugpro-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var blocker = new TcpListener(IPAddress.Loopback, 0);
+        JLinkBusArbiter? arbiter = null;
+        BuildArtifactParserEngine? artifacts = null;
+        KestrelGatewayHost? host = null;
+        try
+        {
+            blocker.Start();
+            int occupiedPort = ((IPEndPoint)blocker.LocalEndpoint).Port;
+
+            var parameters = new ParameterStore(Path.Combine(root, "draft"));
+            parameters.Patch(new Dictionary<string, object?>
+            {
+                ["gateway.securityMode"] = "ReadOnly",
+                ["gateway.port"] = occupiedPort,
+            }, isLocalUi: true);
+            arbiter = new JLinkBusArbiter(parameters);
+            artifacts = new BuildArtifactParserEngine(parameters);
+            var sessionDir = Path.Combine(root, "session");
+            host = new KestrelGatewayHost(
+                parameters, arbiter, artifacts, new SvdDynamicLoader(),
+                new FlashProgrammerEngine(parameters, arbiter), new EdgeRuleEngine(),
+                sessionDir);
+
+            await host.StartAsync();
+
+            Assert.NotEqual(occupiedPort, host.Port);
+            Assert.InRange(host.Port, 1, 65535);
+            Assert.True(File.Exists(Path.Combine(sessionDir, "session.json")));
+            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(sessionDir, "session.json")));
+            Assert.Equal(host.Port, new Uri(doc.RootElement.GetProperty("endpoint").GetString()!).Port);
+            Assert.Equal(host.BearerToken, doc.RootElement.GetProperty("token").GetString());
+        }
+        finally
+        {
+            blocker.Stop();
+            if (host is not null) await host.DisposeAsync();
+            artifacts?.Dispose();
+            arbiter?.Dispose();
+            try { Directory.Delete(root, recursive: true); } catch { /* ignore cleanup errors */ }
+        }
     }
 
     [Fact]

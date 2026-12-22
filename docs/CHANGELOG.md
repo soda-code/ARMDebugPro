@@ -16,7 +16,7 @@ ARMDebugPro.exe  (WinForms · net10.0-windows · win-x64 自包含单文件)
 ├─ WebView2              Edge Chromium 内核
 │  ├─ 启动释放：按构建哈希释放内嵌 Web 资源至 %LOCALAPPDATA%\ARMDebugPro\web\<BuildHash>\
 │  ├─ 虚拟主机：SetVirtualHostNameToFolderMapping(KestrelGatewayHost.LocalUiHost = "armdebugpro.test") → 上述版本隔离目录
-│  └─ 离线前端：https://armdebugpro.test/index.html（index.html + theme.css + app.js + data.js）
+│  └─ 离线前端：https://armdebugpro.test/index.html（index.html + theme.css + assets/js/*.js 原生 ES Modules + assets/data/*.json 按需加载）
 └─ ARMDebugPro.Core      内嵌无头核心引擎（127.0.0.1:5080 Kestrel 网关 + JLinkBusArbiter + IProbeBackend + BuildArtifactParserEngine + SvdDynamicLoader + FlashProgrammerEngine）
 ```
 
@@ -145,6 +145,7 @@ dotnet publish desktop/ArmDebugPro.Desktop.csproj -c Release -o ./dist
 | 结构重组 v4.35 | 2026-12-22 | 1. `KestrelGatewayHost` 改为 partial 类，按领域拆为 ParamProbe/FlashArtifact/Terminal/Watch/PeripheralMemory/Realtime 六个 Endpoint 文件；2. `IProbeBackend.cs` 拆为接口与模型、`JLinkProbeBackend.cs`、`JLinkBusArbiter.cs`；3. `BuildArtifactParserEngine` 拆出 `ArtifactModels.cs`、`IBuildArtifactParser.cs` 及 ELF/MAP/HEX 三个 partial 解析文件；4. 前端迁移至原生 ES Modules（`assets/modules/*.js`） |
 | 安全与文档规范化 v4.36 | 2026-12-22 | 1. `session.json` 写入前收紧 NTFS ACL（仅当前用户与 SYSTEM）；2. 新增 `GatewaySecurityTests`（ReadOnly 写接口 403、Bearer 401、跨站 Origin 403、session ACL）；3. `/api/v1/system/status` 暴露合并读取统计，`watchReadEstimate()` 改按合并批次数计算周期下限；4. 规格文档按 UI/设备/API/发布记录拆分为 4 份并校准 7 处口径冲突；5. 新增 `.github/workflows/release.yml`（`v*` 标签触发测试、单文件发布并上传 GitHub Release） |
 | 前端按需器件库与资源通配 v4.37 | 2026-12-22 | 1. 前端迁至 `assets/js/`：`main.js`、`gatewayClient.js`、`deviceData.js`、`svd_reg_factory.js`；2. 器件库拆为 `assets/data/catalog.json`（9 厂商 62 款）与 16 个 `assets/data/families/<id>.json`，首屏只拉目录，选中器件族后异步加载并缓存，H7R/S 解析结果保持 70 外设/814 寄存器；3. 修复模块拆分后 `mkReg` 未注入导致前端启动失败的问题；4. `ArmDebugPro.Desktop.csproj` 改为 `assets/js/**/*.js` 与 `assets/data/**/*.json` 通配内嵌，`WebAssets` 统一归一化 `%(RecursiveDir)` 反斜杠、递归创建目录并校验 `index.html` / `assets/js/main.js` 存在；5. `release.yml` 生成并上传 `ARMDebugPro.exe.sha256`；6. 新增 `ParameterStoreTests` 验证 `.armproj` 草稿可还原 `watch.pollIntervalMs`；7. `KestrelGatewayHost` 继续拆出 `Session` / `Lifecycle` / `Helpers` 三个 partial 文件，主文件收缩至 6.6 KB；8. 修正 `index.html` 标题与品牌提示仍显示 `V1.0.01.R` 的漂移，并新增 `VersionConsistencyTests` 防回归 |
+| 采样安全与回归加固 v4.38 | 2026-12-22 | 1. `WatchReadCoalescer` 增加 `maxChunkBytes=4096` 上限与 512MB 内存区域边界保护，禁止跨 SRAM/外设合并读取；2. 前端 `estimateWatchBatchCount()` 同步单块上限与区域规则；3. 新增合并边界、安全门禁 `.flm` 路径拦截及端口占用动态回退测试；4. 校准 `spec-api.md` 中 `watch.pollIntervalMs` 范围（`1..5000`）与合并参数说明、重构指南测试统计 |
 
 ## 当前已知边界与后续项
 
