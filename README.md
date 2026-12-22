@@ -72,7 +72,11 @@ ARMDebugPro/
 ├── tests/                              # ArmDebugPro.Core.Tests（xUnit 核心单测）
 ├── .github/workflows/ci.yml            # push / PR 自动构建与单测
 ├── docs/
-│   ├── armdebugpro_v4_12.md            # UI/接口/交付规格与修订记录
+│   ├── armdebugpro_v4_12.md            # 规范文档索引与统一口径
+│   ├── spec-ui.md                      # 界面与交互规范
+│   ├── devices.md                      # 硬件访问、解析与器件库规范
+│   ├── spec-api.md                     # 参数、外部 API 与 MCP 规范
+│   ├── CHANGELOG.md                    # 交付、发布与修订记录
 │   └── armdebugpro-refactor-guide.md   # 架构重构与工程改进指南
 └── scripts/
     └── build.ps1                       # 清理并发布单文件可执行程序
@@ -116,19 +120,23 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 
 ## 外部接口与本地数据
 
-- **本地网关**：`http://127.0.0.1:5080`（仅绑定回环地址），启动时生成 Bearer Token 并写入 `%USERPROFILE%\.armdebugpro\session.json`（含 REST / WebSocket / MCP 端点与 Token）
+- **本地网关**：`http://127.0.0.1:5080`（仅绑定回环地址；端口占用时自动回退系统空闲端口），启动时生成 Bearer Token 并原子写入 `%USERPROFILE%\.armdebugpro\session.json`（含 REST / WebSocket / MCP 端点与 Token；Windows 下 ACL 仅允许当前用户与 SYSTEM 读取）
 - **硬件写入安全门禁**：`ReadOnly`（默认，仅读取与只读监控）/ `AllowList` / `FullAutomation`，通过 `gateway.securityMode` 配置
 - **本地运行数据**：`%LOCALAPPDATA%\ARMDebugPro\`
   - `web\<BuildHash>\`：内嵌前端资源释放目录
   - `last-session.armproj`：参数变更防抖自动快照（异常退出后可恢复现场）
   - `startup-trace.log`：设置环境变量 `ARMDEBUG_TRACE=1` 后写入各启动阶段耗时（默认不产生）
-- 完整参数域、接口契约与错误码见 `docs/armdebugpro_v4_12.md`（第三部分）
+- 完整参数域、接口契约与错误码见 `docs/spec-api.md`
 
 ---
 
 ## 文档
 
-- [UI/接口/交付规格与修订记录](docs/armdebugpro_v4_12.md)
+- [规范文档索引](docs/armdebugpro_v4_12.md)
+- [界面与交互规范](docs/spec-ui.md)
+- [硬件访问、解析与器件库规范](docs/devices.md)
+- [参数、外部 API 与 MCP 规范](docs/spec-api.md)
+- [交付、发布与修订记录](docs/CHANGELOG.md)
 - [架构重构与工程改进指南](docs/armdebugpro-refactor-guide.md)
 - STM32H7R7/S 参考手册 RM0477 体积较大，不随仓库分发，请从 ST 官网（<https://www.st.com>）下载
 

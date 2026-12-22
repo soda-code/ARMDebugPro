@@ -24,10 +24,18 @@ public sealed class ParameterStore
 
     public event Action<IReadOnlyDictionary<string, object?>>? ParametersChanged;
 
-    public ParameterStore()
+    public ParameterStore(string? draftDirectory = null)
     {
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var dir = Path.Combine(localAppData, "ARMDebugPro");
+        string dir;
+        if (string.IsNullOrWhiteSpace(draftDirectory))
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            dir = Path.Combine(localAppData, "ARMDebugPro");
+        }
+        else
+        {
+            dir = draftDirectory;
+        }
         Directory.CreateDirectory(dir);
         _draftPath = Path.Combine(dir, "last-session.armproj");
         InitializeDefaults();

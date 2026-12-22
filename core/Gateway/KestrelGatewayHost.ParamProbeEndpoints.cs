@@ -87,6 +87,10 @@ public sealed partial class KestrelGatewayHost
             swdLoadPct = _arbiter.Backend.SwdLoadPct,
             watchHz = _arbiter.Backend.MeasuredWatchHz,
             rttHz = _arbiter.Backend.MeasuredRttHz,
+            rawVariableCount = Interlocked.Read(ref _lastRawVariableCount),
+            coalescedBatchCount = Interlocked.Read(ref _lastCoalescedBatchCount),
+            savedReads = Math.Max(0,
+                Interlocked.Read(ref _lastRawVariableCount) - Interlocked.Read(ref _lastCoalescedBatchCount)),
             flashProgressPct = _flash.ProgressPct,
             artifact = _artifacts.GetSummary(0)
         }));

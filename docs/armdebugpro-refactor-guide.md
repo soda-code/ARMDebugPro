@@ -4,15 +4,17 @@
 
 ---
 
-## 零、 现状核实（2026-12-16）
+## 零、 现状核实（2026-12-22）
 
 | 指南条目 | 实际状态 | 处理结论 |
 | :--- | :--- | :--- |
 | 根目录 72 MB PDF 需 `git rm --cached` / `filter-repo` | **从未进入版本库**：`.gitignore` 早已含 `*.pdf`，`git ls-files` 查无此文件 | 无需清理历史；README 已补 ST 官网下载链接 |
 | 归档内含 `core/obj/`、`desktop/obj/` | 两者均在 `.gitignore` 中，未跟踪 | 无需 `git rm`；`scripts/build.ps1` 已加 `dotnet clean` |
-| `app.js` 160.6 KB / `data.js` 163.4 KB / `KestrelGatewayHost.cs` 75.3 KB | 实测 156.8 / 159.6 / 73.5 KB | 仍是 P1 重构对象 |
-| 无测试工程 | 属实，仓库仅 `Core` 与 `Desktop` 两个 csproj | P2 待建 `ArmDebugPro.Core.Tests` |
+| `KestrelGatewayHost.cs` 75.3 KB / `IProbeBackend.cs` 28.9 KB / `BuildArtifactParserEngine.cs` 28.1 KB | 已拆分为 partial Endpoint 文件、`JLinkProbeBackend` + `JLinkBusArbiter`、产物模型/接口 + ELF/MAP/HEX 解析 partial | P1 后端拆分完成（v4.35） |
+| `app.js` 156.8 KB / `data.js` 159.6 KB 全局脚本 | 已迁移为 `assets/modules/` 原生 ES Modules（app/api/data/mcu_presets/svd_families/svd_extensions） | P1 前端模块化完成；器件库 JSON 按需加载列为后续优化 |
+| 无测试工程 | 已建 `tests/ArmDebugPro.Core.Tests`（xUnit，28 项测试，含 `GatewaySecurityTests`）与 GitHub Actions CI | P2 单元测试/安全回归完成（v4.34 / v4.36） |
 | 打包 `*.zip` 未忽略 | 属实（工作区有 `ARMDebugPro.zip`） | `.gitignore` 已补 `*.zip` / `*.7z` / `*.tar.gz` |
+| 规格文档单文件 137 KB 且口径冲突 | 已拆分为 `spec-ui.md` / `devices.md` / `spec-api.md` / `CHANGELOG.md`，原文件保留为索引；7 处冲突已校准 | P0 文档规范化完成（v4.36） |
 
 ---
 
@@ -163,3 +165,8 @@ assets/
 - [x] 增加网关动态空闲端口回退与 `session.json` 原子写入
 - [x] 将读取速率迁入 `ParameterStore.watch.pollIntervalMs`（兼容旧 localStorage 一次性迁移）
 - [x] 在变量快照中落地相邻地址合并批量读取（`WatchReadCoalescer`）
+- [x] `session.json` 临时文件原子替换并收紧 Windows ACL（仅当前用户与 SYSTEM）
+- [x] 新增 `GatewaySecurityTests`（ReadOnly 写接口 403 / 无 Token 401 / 跨站 Origin 403 / session ACL）
+- [x] `/api/v1/system/status` 暴露合并读取统计，`watchReadEstimate()` 改按合并批次数计算周期下限
+- [x] 规格文档拆分为 `spec-ui.md` / `devices.md` / `spec-api.md` / `CHANGELOG.md` 并校准 7 处口径冲突
+- [x] 新增 `.github/workflows/release.yml`（`v*` 标签自动发布 `ARMDebugPro.exe`）

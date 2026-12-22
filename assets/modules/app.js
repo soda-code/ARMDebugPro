@@ -26,6 +26,7 @@ import { createApi } from "./api.js";
     mapPath: "build/motor_foc.map",
     svdPath: "STM32H743.svd",
     symbolPriority: "Auto",
+    coalesceGapBytes: 64,
     // RTT
     rttChannel: 0,
     rttLevel: "ALL",
@@ -138,6 +139,7 @@ import { createApi } from "./api.js";
   const HOST_PER_READ_US_DEFAULT = 400;
   // 读取周期预设（ms）：1 ms(1 kHz) … 1000 ms(1 Hz)
   const RATE_PRESETS = [1000, 500, 200, 120, 100, 50, 20, 10, 5, 2, 1];
+  const COALESCE_GAP_BYTES_DEFAULT = 64;
 
   function loadLegacyReadIntervalMs() {
     try {
@@ -152,15 +154,50 @@ import { createApi } from "./api.js";
     try { window.localStorage.removeItem(READ_INTERVAL_LEGACY_KEY); } catch { }
   }
 
-  // 读取能力推算：快照对每个变量单独调一次 JLINKARM_ReadMem，
-  // 单次快照耗时 = 变量数 × (SWD 总线时间 + 主机往返)；有后端实测（watch/timing.avgMs）时直接采信实测。
-  // 「最大读取速率 / 周期下限」因此随当前设定速率（state.speedKhz）与当前监控变量数实时变化。
+  // 前端按后端同一规则（地址升序 + gap 合并）预估批次数；实际快照后改用 watch/timing 的合并批次数。
+  function estimateWatchBatchCount(items, gapBytes) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return 1;
+    const gap = Math.max(0, Number(gapBytes) || 0);
+    const ranges = [];
+    for (const w of list) {
+      const addr = parseInt(String(w && w.address != null ? w.address : "").replace(/^0x/i, ""), 16);
+      if (!Number.isFinite(addr)) continue;
+      const size = Math.max(1, Number(w.size) || 4);
+      ranges.push({ start: addr, end: addr + size });
+    }
+    if (!ranges.length) return 1;
+    ranges.sort((a, b) => a.start - b.start);
+    let batches = 1;
+    let end = ranges[0].end;
+    for (let i = 1; i < ranges.length; i++) {
+      if (ranges[i].start <= end + gap) {
+        end = Math.max(end, ranges[i].end);
+      } else {
+        batches++;
+        end = ranges[i].end;
+      }
+    }
+    return batches;
+  }
+
+  // 读取能力推算：快照按地址合并后每批调一次 JLINKARM_ReadMem，
+  // 单次快照耗时 = 合并批次数 × (SWD 总线时间 + 主机往返)；有后端实测（watch/timing.avgMs）时直接采信实测。
+  // 「最大读取速率 / 周期下限」因此随当前设定速率（state.speedKhz）、监控变量数与地址合并批次数实时变化。
   function watchReadEstimate() {
-    const n = Math.max(1, state.watchList ? state.watchList.length : 0);
+    const watchCount = state.watchList ? state.watchList.length : 0;
+    const rawN = Math.max(1, watchCount);
+    const localBatches = estimateWatchBatchCount(state.watchList, state.coalesceGapBytes ?? COALESCE_GAP_BYTES_DEFAULT);
+    const t = state.watchTiming;
+    const timingBatches = t && Number(t.coalescedBatchCount) > 0 && Number(t.rawVariableCount) === watchCount
+      ? Number(t.coalescedBatchCount)
+      : 0;
+    const n = Math.max(1, timingBatches || localBatches);
     const swdHz = Math.max(1, Number(state.speedKhz) || 4000) * 1000;   // kHz → Hz
     const busUs = n * (SWD_READ_FRAME_BITS / swdHz) * 1e6;
-    const t = state.watchTiming;
-    const measuredMs = t && Number(t.samples) > 0 && Number(t.avgMs) > 0 ? Number(t.avgMs) : 0;
+    const measuredMs = t && Number(t.samples) > 0 && Number(t.avgMs) > 0 && Number(t.rawVariableCount) === watchCount
+      ? Number(t.avgMs)
+      : 0;
     const hostPerReadUs = measuredMs > 0
       ? Math.max(20, (measuredMs * 1000 - busUs) / n)
       : HOST_PER_READ_US_DEFAULT;
@@ -169,7 +206,9 @@ import { createApi } from "./api.js";
     const minMs = Math.max(READ_INTERVAL_MIN, Math.min(READ_INTERVAL_MAX, Math.ceil(estMs - 1e-6)));
     return {
       n,
-      watchCount: state.watchList ? state.watchList.length : 0,
+      rawN,
+      batchCount: n,
+      watchCount,
       swdHz,
       busUs,
       hostPerReadUs,
@@ -201,7 +240,7 @@ import { createApi } from "./api.js";
     const swdEl = document.getElementById("readSwdInfo");
     if (swdEl) {
       const mhz = est.swdHz / 1e6;
-      swdEl.textContent = `${mhz % 1 === 0 ? mhz.toFixed(0) : mhz.toFixed(1)} MHz（probe.speedKhz=${state.speedKhz} kHz）· 监控 ${est.watchCount} 个变量`;
+      swdEl.textContent = `${mhz % 1 === 0 ? mhz.toFixed(0) : mhz.toFixed(1)} MHz（probe.speedKhz=${state.speedKhz} kHz）· 监控 ${est.watchCount} 个变量${est.watchCount > est.n ? `（合并 ${est.n} 批）` : ""}`;
     }
     const estEl = document.getElementById("readEstimate");
     if (estEl) {
@@ -228,7 +267,7 @@ import { createApi } from "./api.js";
     if (opts && opts.toast) {
       const hz = (1000 / v).toFixed(1);
       if (requested > 0 && requested < est.minMs) {
-        toast(`读取速率下限 ${est.minMs} ms（按当前 SWD ${(est.swdHz / 1e6).toFixed(1)} MHz · ${est.n} 个变量推算单次快照 ${fmtUs(est.estUs)}），已设为 ${v} ms（≈ ${hz} Hz）`);
+        toast(`读取速率下限 ${est.minMs} ms（按当前 SWD ${(est.swdHz / 1e6).toFixed(1)} MHz · ${est.watchCount} 个变量${est.watchCount > est.n ? `合并为 ${est.n} 批` : ""}推算单次快照 ${fmtUs(est.estUs)}），已设为 ${v} ms（≈ ${hz} Hz）`);
       } else {
         toast(`读取速率已设为 ${v} ms（≈ ${hz} Hz）`);
       }
@@ -3389,10 +3428,15 @@ import { createApi } from "./api.js";
   fetchArtifactSummary();
 
   (function syncSymbolPriority(attempt) {
-    api("GET", "/api/v1/params?keys=symbols.symbolSourcePriority").then(r => {
-      const v = r && r.ok && r.data ? r.data["symbols.symbolSourcePriority"] : null;
+    api("GET", "/api/v1/params?keys=symbols.symbolSourcePriority,symbols.coalesceGapBytes").then(r => {
+      const d = r && r.ok && r.data ? r.data : null;
+      const v = d ? d["symbols.symbolSourcePriority"] : null;
       if (v) state.symbolPriority = v;
-      else if (attempt < 4) setTimeout(() => syncSymbolPriority(attempt + 1), 600);
+      if (d && d["symbols.coalesceGapBytes"] != null) {
+        const gap = Number(d["symbols.coalesceGapBytes"]);
+        if (Number.isFinite(gap) && gap >= 0) state.coalesceGapBytes = gap;
+      }
+      if (!v && attempt < 4) setTimeout(() => syncSymbolPriority(attempt + 1), 600);
     });
   })(0);
   syncReadIntervalMs(0);
