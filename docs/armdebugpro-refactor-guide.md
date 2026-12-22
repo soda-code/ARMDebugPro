@@ -158,5 +158,8 @@ assets/
 - [ ] 拆分 `KestrelGatewayHost.cs` 为按领域划分的 Endpoint 类
 - [ ] 拆分 `IProbeBackend.cs` 与 `BuildArtifactParserEngine.cs` 的接口与具体实现
 - [ ] 将 `assets/app.js` 与 `assets/data.js` 重构为 ES Modules 目录结构
-- [ ] 创建 `ArmDebugPro.Core.Tests` 并完成核心解析器与解码器单元测试
-- [ ] 为 Kestrel 网关增加 `127.0.0.1` 绑定限制与会话 Token 鉴权
+- [x] 创建 `ArmDebugPro.Core.Tests` 并完成核心解析器与解码器单元测试
+- [x] 为 Kestrel 网关增加 `127.0.0.1` 绑定限制与会话 Token 鉴权
+- [x] 增加网关动态空闲端口回退与 `session.json` 原子写入
+- [x] 将读取速率迁入 `ParameterStore.watch.pollIntervalMs`（兼容旧 localStorage 一次性迁移）
+- [x] 在变量快照中落地相邻地址合并批量读取（`WatchReadCoalescer`）

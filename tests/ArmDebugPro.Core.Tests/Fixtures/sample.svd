@@ -1,0 +1,25 @@
+<device>
+  <peripherals>
+    <peripheral>
+      <name>TIM1</name>
+      <baseAddress>0x40010000</baseAddress>
+      <groupName>TIM</groupName>
+      <registers>
+        <register>
+          <name>CR1</name>
+          <addressOffset>0x0</addressOffset>
+          <resetValue>0x0</resetValue>
+          <access>read-write</access>
+          <fields>
+            <field>
+              <name>CEN</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+              <description>Counter enable</description>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>

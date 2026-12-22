@@ -27,7 +27,8 @@ public static class MemoryValueDecoder
     /// <summary>单个元素（去掉数组维度后）的字节宽度。</summary>
     public static int ElementSize(string? type)
     {
-        var t = Normalize(type);
+        // 数组维度在 TotalSize 中单独乘算，元素宽度必须去掉 [N] 后再判断
+        var t = Normalize(StripArray(type));
         if (t.Length == 0) return 4;
         if (t.EndsWith("*")) return 4;                       // ARM32 指针
         if (t.Contains("**")) return 4;

@@ -15,7 +15,7 @@
 | :--- | :--- |
 | 探针与芯片 | 支持 J-Link 全系列探针与自定义 DLL 目录；内置 9 家厂商 / 62 款芯片选型库，按当前芯片型号自动匹配器件族（16 族外设与寄存器模板），并支持外部 CMSIS-SVD XML 动态加载 |
 | 终端日志 | RTT 日志通道查看、发送、过滤与自动滚动 |
-| 变量波形 | 从 `.elf`/`.axf`/`.out`（DWARF v2~v5，含结构体/位域/数组）与 `.map` 中检索符号并添加监控；自动过滤 `code`/函数类符号，支持触发模式、实时采样与降采样波形 |
+| 变量波形 | 从 `.elf`/`.axf`/`.out`（DWARF v2~v5，含结构体/位域/数组）与 `.map` 中检索符号并添加监控；自动过滤 `code`/函数类符号，支持相邻地址合并批量读取、触发模式、实时采样与降采样波形 |
 | 外设寄存 | 按当前芯片/外部 SVD 生成外设与寄存器表，支持外设下拉、位域视图、全库检索与自动读取，以及寄存器读写 |
 | 内存查看 | 原始内存 Hex/ASCII 检视与修改，单次读取上限 16 KB，内置 XIP 未映射保护 |
 | 程序下载 | 片内 Flash 与片外 QSPI/OSPI/FMC Flash 烧录；基于 J-Link 原生 `JLINK_DownloadFile` / `JLINK_EraseChip`，支持 `.elf`/`.axf`/`.out`/`.hex`/`.srec`/`.bin`，ELF/AXF 按 Flash 段转 Intel HEX 下载；`.flm` 支持解析/载入，自定义算法执行链路暂未接入 |
@@ -64,6 +64,8 @@ ARMDebugPro/
 │   ├── WebAssets.cs                    # 内嵌 Web 资源释放与缓存清理
 │   ├── StartupTrace.cs                 # 启动耗时追踪（ARMDEBUG_TRACE=1 开启）
 │   └── Program.cs
+├── tests/                              # ArmDebugPro.Core.Tests（xUnit 核心单测）
+├── .github/workflows/ci.yml            # push / PR 自动构建与单测
 ├── docs/
 │   ├── armdebugpro_v4_12.md            # UI/接口/交付规格与修订记录
 │   └── armdebugpro-refactor-guide.md   # 架构重构与工程改进指南
@@ -92,6 +94,9 @@ ARMDebugPro/
 ```powershell
 # 开发运行
 dotnet run --project desktop/ArmDebugPro.Desktop.csproj -c Debug
+
+# 单元测试
+dotnet test tests/ArmDebugPro.Core.Tests/ArmDebugPro.Core.Tests.csproj -c Debug
 
 # 单文件发布（产物：dist/ARMDebugPro.exe）
 dotnet publish desktop/ArmDebugPro.Desktop.csproj -c Release -o ./dist

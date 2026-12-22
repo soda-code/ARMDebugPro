@@ -9,7 +9,10 @@ using ArmDebugPro.Core.Models;
 using ArmDebugPro.Core.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace ArmDebugPro.Core.Gateway;
@@ -69,18 +72,21 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
     private readonly ConcurrentQueue<(DateTime Ts, double Ms)> _snapSamples = new();
     private readonly ConcurrentQueue<(DateTime Ts, uint Tick)> _mcuTickSamples = new();
     private long _snapCount;
+    private long _lastCoalescedBatchCount;
+    private long _lastRawVariableCount;
     private readonly ConcurrentQueue<object> _auditLogs = new();
     private readonly ConcurrentQueue<object> _rttLogs = new();
     private readonly SerialTerminalService _serial = new();
     private readonly NetTerminalService _net = new();
     private readonly string _bearerToken;
     private WebApplication? _app;
+    private int _boundPort;
     private long _rttSeq = 1;
 
     private static readonly string[] Palette = { "#2563EB", "#059669", "#D97706", "#DC2626", "#7C3AED", "#0891B2" };
 
     public string BearerToken => _bearerToken;
-    public int Port => _params.Get("gateway.port", 5080);
+    public int Port => _boundPort > 0 ? _boundPort : _params.Get("gateway.port", 5080);
 
     public KestrelGatewayHost(
         ParameterStore paramStore,
@@ -98,11 +104,11 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
         _rules = rules;
 
         _bearerToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        WriteSessionFile();
         SeedInitialWatchAndRtt();
     }
 
-    private void WriteSessionFile()
+    /// <summary>原子写入 session.json：先写临时文件再替换，避免外部工具读到半截 JSON。</summary>
+    private void WriteSessionFile(int port)
     {
         try
         {
@@ -110,15 +116,18 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
             var dir = Path.Combine(home, ".armdebugpro");
             Directory.CreateDirectory(dir);
             var sessionPath = Path.Combine(dir, "session.json");
-            File.WriteAllText(sessionPath, JsonSerializer.Serialize(new
+            var tmpPath = sessionPath + ".tmp";
+            var payload = JsonSerializer.Serialize(new
             {
-                endpoint = $"http://127.0.0.1:{Port}",
-                wsEndpoint = $"ws://127.0.0.1:{Port}/ws/stream",
-                mcpEndpoint = $"http://127.0.0.1:{Port}/mcp",
+                endpoint = $"http://127.0.0.1:{port}",
+                wsEndpoint = $"ws://127.0.0.1:{port}/ws/stream",
+                mcpEndpoint = $"http://127.0.0.1:{port}/mcp",
                 token = _bearerToken,
                 pid = Environment.ProcessId,
                 startedAt = DateTimeOffset.UtcNow
-            }, new JsonSerializerOptions { WriteIndented = true }));
+            }, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(tmpPath, payload);
+            File.Move(tmpPath, sessionPath, overwrite: true);
         }
         catch { /* ignore session file write issues */ }
     }
@@ -126,64 +135,103 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
     private void SeedInitialWatchAndRtt()
     {
         // 监控列表与 RTT 日志一律来自真实目标：启动时不再注入任何演示变量/日志
-        _auditLogs.Enqueue(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "System", level = "INFO", message = "Kestrel local gateway initialized on 127.0.0.1:5080." });
+        _auditLogs.Enqueue(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "System", level = "INFO", message = "Kestrel local gateway starting." });
     }
 
     public async Task StartAsync(CancellationToken ct = default)
     {
-        var builder = WebApplication.CreateBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.UseKestrel(opt => opt.Listen(IPAddress.Loopback, Port));
-
-        _app = builder.Build();
-        _app.UseWebSockets();
-
-        // Security middleware: Block cross-site Origin (allow embedded WebView2 virtual host) & enforce Bearer Token
-        _app.Use(async (ctx, next) =>
+        // 优先生效 gateway.port；端口被占用（多开/其它程序）时回退到系统分配的空闲端口。
+        // 注意：每次尝试都创建新的 WebApplication，失败实例必须释放，避免 Kestrel 内部资源残留。
+        async Task<int> StartOnPortAsync(int port)
         {
-            var origin = ctx.Request.Headers.Origin.ToString();
-            if (!string.IsNullOrEmpty(origin))
+            var builder = WebApplication.CreateBuilder();
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseKestrel(opt => opt.Listen(IPAddress.Loopback, port));
+
+            var app = builder.Build();
+            try
             {
-                if (origin.Equals(LocalUiOrigin, StringComparison.OrdinalIgnoreCase))
+                app.UseWebSockets();
+
+                // Security middleware: Block cross-site Origin (allow embedded WebView2 virtual host) & enforce Bearer Token
+                app.Use(async (ctx, next) =>
                 {
-                    ctx.Response.Headers.AccessControlAllowOrigin = origin;
-                    ctx.Response.Headers.AccessControlAllowHeaders = "Authorization, Content-Type, X-ArmDebug-LocalUI";
-                    ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, PATCH, DELETE, OPTIONS";
-                    if (HttpMethods.IsOptions(ctx.Request.Method))
+                    var origin = ctx.Request.Headers.Origin.ToString();
+                    if (!string.IsNullOrEmpty(origin))
                     {
-                        ctx.Response.StatusCode = 204;
-                        return;
+                        if (origin.Equals(LocalUiOrigin, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ctx.Response.Headers.AccessControlAllowOrigin = origin;
+                            ctx.Response.Headers.AccessControlAllowHeaders = "Authorization, Content-Type, X-ArmDebug-LocalUI";
+                            ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, PATCH, DELETE, OPTIONS";
+                            if (HttpMethods.IsOptions(ctx.Request.Method))
+                            {
+                                ctx.Response.StatusCode = 204;
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            ctx.Response.StatusCode = 403;
+                            await ctx.Response.WriteAsJsonAsync(ApiEnvelope<object?>.Fail(
+                                ErrorCodes.SecurityModeRestricted, "Cross-origin browser requests are blocked.", _params.SecurityMode));
+                            return;
+                        }
                     }
-                }
-                else
-                {
-                    ctx.Response.StatusCode = 403;
-                    await ctx.Response.WriteAsJsonAsync(ApiEnvelope<object?>.Fail(
-                        ErrorCodes.SecurityModeRestricted, "Cross-origin browser requests are blocked.", _params.SecurityMode));
-                    return;
-                }
+
+                    bool isLocalUi = ctx.Request.Headers.ContainsKey("X-ArmDebug-LocalUI") ||
+                                     origin.Equals(LocalUiOrigin, StringComparison.OrdinalIgnoreCase);
+
+                    if (!isLocalUi && ctx.Request.Path.StartsWithSegments("/api"))
+                    {
+                        var auth = ctx.Request.Headers.Authorization.ToString();
+                        if (auth != $"Bearer {_bearerToken}")
+                        {
+                            ctx.Response.StatusCode = 401;
+                            await ctx.Response.WriteAsJsonAsync(ApiEnvelope<object?>.Fail(
+                                ErrorCodes.SecurityModeRestricted, "Missing or invalid Bearer token.", _params.SecurityMode));
+                            return;
+                        }
+                    }
+
+                    await next();
+                });
+
+                MapEndpoints(app);
+                await app.StartAsync(ct);
+
+                var addresses = app.Services.GetRequiredService<IServer>()
+                    .Features.Get<IServerAddressesFeature>()?.Addresses;
+                var bound = addresses?.Select(a => Uri.TryCreate(a, UriKind.Absolute, out var u) ? u.Port : 0)
+                    .FirstOrDefault(p => p > 0) ?? port;
+                _app = app;
+                return bound;
             }
-
-            bool isLocalUi = ctx.Request.Headers.ContainsKey("X-ArmDebug-LocalUI") ||
-                             origin.Equals(LocalUiOrigin, StringComparison.OrdinalIgnoreCase);
-
-            if (!isLocalUi && ctx.Request.Path.StartsWithSegments("/api"))
+            catch
             {
-                var auth = ctx.Request.Headers.Authorization.ToString();
-                if (auth != $"Bearer {_bearerToken}")
-                {
-                    ctx.Response.StatusCode = 401;
-                    await ctx.Response.WriteAsJsonAsync(ApiEnvelope<object?>.Fail(
-                        ErrorCodes.SecurityModeRestricted, "Missing or invalid Bearer token.", _params.SecurityMode));
-                    return;
-                }
+                await app.DisposeAsync();
+                throw;
             }
+        }
 
-            await next();
+        int preferredPort = _params.Get("gateway.port", 5080);
+        try
+        {
+            _boundPort = await StartOnPortAsync(preferredPort);
+        }
+        catch (IOException)
+        {
+            _boundPort = await StartOnPortAsync(0); // 动态空闲端口回退
+        }
+
+        WriteSessionFile(_boundPort);
+        _auditLogs.Enqueue(new
+        {
+            ts = DateTime.Now.ToString("HH:mm:ss.fff"),
+            source = "System",
+            level = "INFO",
+            message = $"Kestrel local gateway listening on 127.0.0.1:{_boundPort}."
         });
-
-        MapEndpoints(_app);
-        await _app.StartAsync(ct);
 
         // 启动即恢复上次的编译产物：符号表在连接前就绪，变量监控/符号搜索无需用户再点一次。
         // 大 ELF 的 DWARF 解析可能耗时数百毫秒到数秒，放到后台线程，避免阻塞网关就绪与首屏。
@@ -1191,12 +1239,75 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
         app.MapGet("/api/v1/watch/snapshot", () =>
         {
             var swSample = System.Diagnostics.Stopwatch.StartNew();
-            // 从目标内存读取原始字节，再按类型/位域解码（不再生成伪值）
-            var snap = _watchList.Values.Select(w =>
+            var items = _watchList.Values.ToList();
+            var buffers = new Dictionary<string, (byte[]? Buffer, string? Error)>(StringComparer.Ordinal);
+            int gapBytes = Math.Clamp(_params.Get("symbols.coalesceGapBytes", 64), 0, 1024);
+            int batchCount = 0;
+
+            // 按内核分组后按地址排序合并相邻区间，一次 JLINKARM_ReadMem 读取多个变量，减少 USB/主机往返。
+            foreach (var coreGroup in items.GroupBy(w => w.CoreIndex))
             {
-                int extent = Math.Clamp(w.ByteSize > 0 ? w.ByteSize : MemoryValueDecoder.TotalSize(w.DataType, 4), 1, 4096);
-                var (ok, data, err) = _arbiter.Backend.ReadMemory(w.Address, extent, w.CoreIndex);
-                byte[]? buf = ok ? data : null;
+                var spans = coreGroup.Select(w =>
+                {
+                    var (start, end) = WatchReadCoalescer.ItemRange(w);
+                    return new WatchReadSpan(start, end, w);
+                }).ToList();
+                var batches = WatchReadCoalescer.Coalesce(spans, gapBytes);
+                batchCount += batches.Count;
+
+                foreach (var batch in batches)
+                {
+                    long spanLen = (long)batch.End - (long)batch.Start;
+                    if (spanLen <= 0 || spanLen > 1_048_576)
+                    {
+                        // 异常超长区间：退回逐项读取，避免一次性分配过大缓冲区
+                        foreach (var span in batch.Spans)
+                        {
+                            int extent = WatchReadCoalescer.ItemExtent(span.Item);
+                            var (iok, idata, ierr) = _arbiter.Backend.ReadMemory(span.Item.Address, extent, span.Item.CoreIndex);
+                            buffers[span.Item.Path] = (iok ? idata : null, iok ? null : (ierr ?? "MEMORY_READ_FAILED"));
+                        }
+                        continue;
+                    }
+
+                    var (ok, data, err) = _arbiter.Backend.ReadMemory(batch.Start, (int)spanLen, coreGroup.Key);
+                    foreach (var span in batch.Spans)
+                    {
+                        if (!ok)
+                        {
+                            buffers[span.Item.Path] = (null, err ?? "MEMORY_READ_FAILED");
+                            continue;
+                        }
+
+                        int offset = (int)(span.Item.Address - batch.Start);
+                        int extent = WatchReadCoalescer.ItemExtent(span.Item);
+                        if (offset < 0 || offset + extent > data.Length)
+                        {
+                            buffers[span.Item.Path] = (null, "MEMORY_READ_OUT_OF_RANGE");
+                            continue;
+                        }
+
+                        var slice = new byte[extent];
+                        Buffer.BlockCopy(data, offset, slice, 0, extent);
+                        buffers[span.Item.Path] = (slice, null);
+                    }
+                }
+            }
+
+            Interlocked.Exchange(ref _lastCoalescedBatchCount, batchCount);
+            Interlocked.Exchange(ref _lastRawVariableCount, items.Count);
+
+            // 从目标内存读取原始字节，再按类型/位域解码（不再生成伪值）
+            var snap = items.Select(w =>
+            {
+                byte[]? buf = null;
+                string? parentErr = "MEMORY_READ_FAILED";
+                if (buffers.TryGetValue(w.Path, out var b))
+                {
+                    buf = b.Buffer;
+                    parentErr = b.Error;
+                }
+                bool ok = buf is not null;
                 var top = MemoryValueDecoder.Decode(buf, 0, w.DataType, w.BitOffset, w.BitWidth);
 
                 return new
@@ -1214,7 +1325,7 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
                     value = top.Value,
                     display = ok ? top.Display : "--",
                     valid = ok && top.Valid,
-                    error = ok ? top.Error : (err ?? "MEMORY_READ_FAILED"),
+                    error = ok ? top.Error : (parentErr ?? "MEMORY_READ_FAILED"),
                     w.IsComposite,
                     fields = w.Fields?.Select(f =>
                     {
@@ -1308,6 +1419,9 @@ public sealed class KestrelGatewayHost : IAsyncDisposable
             return Ok(new
             {
                 watchCount = _watchList.Count,
+                rawVariableCount = Interlocked.Read(ref _lastRawVariableCount),
+                coalescedBatchCount = Interlocked.Read(ref _lastCoalescedBatchCount),
+                savedReads = Math.Max(0, Interlocked.Read(ref _lastRawVariableCount) - Interlocked.Read(ref _lastCoalescedBatchCount)),
                 samples = arr.Length,
                 windowSec = Math.Round(span, 2),
                 hz = span > 0 ? Math.Round((arr.Length - 1) / span, 2) : 0,

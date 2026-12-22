@@ -124,7 +124,7 @@ public sealed class ParameterStore
         Register(new("rtt.pinnedMacros", "array", new[] { "status", "motor stop" }));
 
         // watch.*
-        Register(new("watch.pollIntervalMs", "int", 5, Min: 1, Max: 1000));
+        Register(new("watch.pollIntervalMs", "int", 120, Min: 1, Max: 5000));
         Register(new("watch.bufferDepth", "int", 10000, Min: 500, Max: 100000));
         Register(new("watch.viewMode", "string", "Waveform", AllowedValues: new[] { "Waveform", "Table", "Replay" }));
         Register(new("watch.triggerMode", "string", "FreeRun", AllowedValues: new[] { "FreeRun", "RisingEdge", "FallingEdge", "Threshold" }));

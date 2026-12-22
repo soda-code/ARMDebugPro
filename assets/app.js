@@ -123,8 +123,9 @@
   };
 
   // --- 读取速率（变量轮询周期，ms）---
-  // 由「全局设置 → 读取速率」与「变量波形」页工具栏下拉共同修改，localStorage 记住。
-  const READ_INTERVAL_KEY = "armdebugpro.readIntervalMs";
+  // 由「全局设置 → 读取速率」与「变量波形」页工具栏下拉共同修改；持久化到 ParameterStore（watch.pollIntervalMs），
+  // 随 .armproj 导入导出。旧版 localStorage 键仅用于一次性迁移。
+  const READ_INTERVAL_LEGACY_KEY = "armdebugpro.readIntervalMs";
   const READ_INTERVAL_MIN = 1;      // 绝对下限；实际下限由「当前 SWD 速率 + 变量数」推算（见 watchReadEstimate）
   const READ_INTERVAL_MAX = 5000;
   const READ_INTERVAL_DEFAULT = 120;
@@ -135,12 +136,17 @@
   // 读取周期预设（ms）：1 ms(1 kHz) … 1000 ms(1 Hz)
   const RATE_PRESETS = [1000, 500, 200, 120, 100, 50, 20, 10, 5, 2, 1];
 
-  function loadReadIntervalMs() {
+  function loadLegacyReadIntervalMs() {
     try {
-      const v = Number(window.localStorage.getItem(READ_INTERVAL_KEY));
-      if (Number.isFinite(v) && v >= READ_INTERVAL_MIN && v <= READ_INTERVAL_MAX) return Math.round(v);
-    } catch { }
-    return READ_INTERVAL_DEFAULT;
+      const raw = window.localStorage.getItem(READ_INTERVAL_LEGACY_KEY);
+      if (raw === null) return null;
+      const v = Number(raw);
+      return Number.isFinite(v) && v >= READ_INTERVAL_MIN && v <= READ_INTERVAL_MAX ? Math.round(v) : null;
+    } catch { return null; }
+  }
+
+  function clearLegacyReadIntervalMs() {
+    try { window.localStorage.removeItem(READ_INTERVAL_LEGACY_KEY); } catch { }
   }
 
   // 读取能力推算：快照对每个变量单独调一次 JLINKARM_ReadMem，
@@ -210,7 +216,10 @@
     const requested = Math.round(Number(ms) || READ_INTERVAL_DEFAULT);
     const v = Math.max(est.minMs, Math.min(READ_INTERVAL_MAX, requested));
     state.readIntervalMs = v;
-    try { window.localStorage.setItem(READ_INTERVAL_KEY, String(v)); } catch { }
+    if (!opts || opts.persist !== false) {
+      clearLegacyReadIntervalMs();
+      api("PATCH", "/api/v1/params", { updates: { "watch.pollIntervalMs": v } });
+    }
     // 立即按新周期重排下一次轮询（避免从长周期切到短周期时要等满旧周期）
     if (typeof scheduleTelemetryTick === "function") scheduleTelemetryTick();
     if (opts && opts.toast) {
@@ -224,7 +233,24 @@
     return v;
   }
 
-  state.readIntervalMs = loadReadIntervalMs();
+  // 启动时从 ParameterStore 回读；兼容旧版 localStorage 并做一次性迁移。
+  async function syncReadIntervalMs(attempt) {
+    const legacy = loadLegacyReadIntervalMs();
+    const r = await api("GET", "/api/v1/params?keys=watch.pollIntervalMs");
+    if (!r || !r.ok || !r.data) {
+      if (attempt < 4) setTimeout(() => syncReadIntervalMs(attempt + 1), 600);
+      return;
+    }
+    const backend = Number(r.data["watch.pollIntervalMs"]);
+    let target = legacy !== null ? legacy : (Number.isFinite(backend) && backend > 0 ? backend : READ_INTERVAL_DEFAULT);
+    // 旧版本未使用该参数，草稿里可能残留 1~5ms 的过期默认值；无旧 localStorage 时迁到 120ms。
+    if (legacy === null && backend > 0 && backend <= 5) target = READ_INTERVAL_DEFAULT;
+    target = Math.max(READ_INTERVAL_MIN, Math.min(READ_INTERVAL_MAX, Math.round(target)));
+    setReadIntervalMs(target, { persist: target !== backend, toast: false });
+    if (legacy !== null) clearLegacyReadIntervalMs();
+  }
+
+  state.readIntervalMs = READ_INTERVAL_DEFAULT;
 
   // --- Native WebView2 Bridge ---
   const pendingReplies = new Map();
@@ -1949,7 +1975,7 @@
     // 采样刷新信息统一进底栏（页面内不再显示「采样中/等待 uwTick」提示）
     const gap = d.hz > 0 ? Math.round(1000 / d.hz) : 0;
     markRefresh("watch", `${Number(d.hz).toFixed(1)} Hz`, {
-      detail: `间隔 ${gap} ms（设定 ${state.readIntervalMs} ms）· RTT ${lastRttMs.toFixed(1)} ms · 后端 avg ${d.avgMs} ms / max ${d.maxMs} ms · ${d.watchCount} 变量 · 跳过 ${snapDrops} 次`
+      detail: `间隔 ${gap} ms（设定 ${state.readIntervalMs} ms）· RTT ${lastRttMs.toFixed(1)} ms · 后端 avg ${d.avgMs} ms / max ${d.maxMs} ms · ${d.watchCount} 变量 · 合并读 ${d.coalescedBatchCount ?? "—"}/${d.rawVariableCount ?? "—"} 批 · 跳过 ${snapDrops} 次`
         + ` · MCU tick ${d.mcuTick} @${Number(d.mcuTickHz).toFixed(0)} Hz · ${d.mcuTickAddress || "未加载符号表"}`
         + ` · 累计 ${d.totalRequests} 次 · 后端 ${d.backend} (${d.state})`,
     });
@@ -3378,6 +3404,7 @@
       else if (attempt < 4) setTimeout(() => syncSymbolPriority(attempt + 1), 600);
     });
   })(0);
+  syncReadIntervalMs(0);
   syncProbeStatus().then(() => {
     // 启动时按真实探针尝试连接一次；失败则保持未连接，绝不进入任何仿真模式
     if (!state.connected) api("POST", "/api/v1/probe/connect", {}).then(() => syncProbeStatus());
