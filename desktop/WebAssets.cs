@@ -6,24 +6,15 @@ namespace ArmDebugPro.Desktop;
 
 public static class WebAssets
 {
-    private static readonly (string ResourceName, string RelativePath)[] Files =
-    {
-        ("web/index.html", "index.html"),
-        ("web/assets/theme.css", Path.Combine("assets", "theme.css")),
-        ("web/assets/modules/api.js", Path.Combine("assets", "modules", "api.js")),
-        ("web/assets/modules/data.js", Path.Combine("assets", "modules", "data.js")),
-        ("web/assets/modules/mcu_presets.js", Path.Combine("assets", "modules", "mcu_presets.js")),
-        ("web/assets/modules/svd_families.js", Path.Combine("assets", "modules", "svd_families.js")),
-        ("web/assets/modules/svd_extensions.js", Path.Combine("assets", "modules", "svd_extensions.js")),
-        ("web/assets/modules/app.js", Path.Combine("assets", "modules", "app.js"))
-    };
+    private const string ResourcePrefix = "web/";
 
     public static string ExtractToVersionedFolder()
     {
         var asm = Assembly.GetExecutingAssembly();
+        var files = DiscoverFiles(asm);
         // 只改前端资源（不动 C#）时 MVID 不变，因此把资源内容摘要也并入指纹，
         // 否则会命中旧缓存目录、继续加载上一版界面。
-        var hashInput = $"{asm.GetName().Version}-{asm.ManifestModule.ModuleVersionId}-{ResourceDigest(asm)}";
+        var hashInput = $"{asm.GetName().Version}-{asm.ManifestModule.ModuleVersionId}-{ResourceDigest(asm, files)}";
         var buildHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hashInput)))[..12].ToLowerInvariant();
 
         var webRoot = Path.Combine(
@@ -32,27 +23,52 @@ public static class WebAssets
         var targetDir = Path.Combine(webRoot, buildHash);
         Directory.CreateDirectory(targetDir);
 
-        foreach (var (resName, relPath) in Files)
+        foreach (var (resName, relPath) in files)
         {
             using var stream = asm.GetManifestResourceStream(resName)
                 ?? throw new InvalidOperationException($"缺少内嵌资源: {resName}");
             var outFile = Path.Combine(targetDir, relPath);
             Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
-            // 目录名已包含资源内容摘要：同名文件存在即内容一致，跳过重复写盘（热启动少一次 300 KB IO）
+            // 目录名已包含资源内容摘要：同名文件存在即内容一致，跳过重复写盘。
             if (File.Exists(outFile) && new FileInfo(outFile).Length == stream.Length) continue;
             using var fs = File.Create(outFile);
             stream.CopyTo(fs);
+        }
+
+        // 虚拟主机首屏依赖这两个入口，缺失时明确失败，避免白屏排障困难。
+        if (!File.Exists(Path.Combine(targetDir, "index.html")) ||
+            !File.Exists(Path.Combine(targetDir, "assets", "js", "main.js")))
+        {
+            throw new InvalidOperationException($"Web 资源释放不完整: {targetDir}");
         }
 
         _ = Task.Run(() => CleanupOldCaches(webRoot, buildHash));
         return targetDir;
     }
 
-    private static string ResourceDigest(Assembly asm)
+    private static (string ResourceName, string RelativePath)[] DiscoverFiles(Assembly asm)
+    {
+        var files = new List<(string ResourceName, string RelativePath)>();
+        foreach (var rawName in asm.GetManifestResourceNames())
+        {
+            // MSBuild 在 Windows 下可能把 %(RecursiveDir) 的反斜杠写入资源名，统一归一化为 '/'。
+            var normalized = rawName.Replace('\\', '/');
+            if (!normalized.StartsWith(ResourcePrefix, StringComparison.Ordinal)) continue;
+            var rel = normalized[ResourcePrefix.Length..];
+            if (string.IsNullOrWhiteSpace(rel) || rel.Contains("..", StringComparison.Ordinal)) continue;
+            var relPath = Path.Combine(rel.Split('/', StringSplitOptions.RemoveEmptyEntries));
+            files.Add((rawName, relPath));
+        }
+        return files
+            .OrderBy(f => f.RelativePath.Replace('\\', '/'), StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private static string ResourceDigest(Assembly asm, (string ResourceName, string RelativePath)[] files)
     {
         using var sha = SHA256.Create();
         using var all = new MemoryStream();
-        foreach (var (resName, _) in Files)
+        foreach (var (resName, _) in files)
         {
             using var s = asm.GetManifestResourceStream(resName);
             if (s is null) continue;

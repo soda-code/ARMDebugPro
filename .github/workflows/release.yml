@@ -20,8 +20,15 @@ jobs:
         run: dotnet test ARMDebugPro.sln -c Release --verbosity normal
       - name: Publish single-file exe
         run: dotnet publish desktop/ArmDebugPro.Desktop.csproj -c Release -o ./dist
-      - name: Attach exe to GitHub Release
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist/ARMDebugPro.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ARMDebugPro.exe" | Set-Content -Path dist/ARMDebugPro.exe.sha256 -Encoding ascii
+      - name: Attach exe and checksum to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/ARMDebugPro.exe
+          files: |
+            dist/ARMDebugPro.exe
+            dist/ARMDebugPro.exe.sha256

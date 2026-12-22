@@ -10,8 +10,8 @@
 | :--- | :--- | :--- |
 | 根目录 72 MB PDF 需 `git rm --cached` / `filter-repo` | **从未进入版本库**：`.gitignore` 早已含 `*.pdf`，`git ls-files` 查无此文件 | 无需清理历史；README 已补 ST 官网下载链接 |
 | 归档内含 `core/obj/`、`desktop/obj/` | 两者均在 `.gitignore` 中，未跟踪 | 无需 `git rm`；`scripts/build.ps1` 已加 `dotnet clean` |
-| `KestrelGatewayHost.cs` 75.3 KB / `IProbeBackend.cs` 28.9 KB / `BuildArtifactParserEngine.cs` 28.1 KB | 已拆分为 partial Endpoint 文件、`JLinkProbeBackend` + `JLinkBusArbiter`、产物模型/接口 + ELF/MAP/HEX 解析 partial | P1 后端拆分完成（v4.35） |
-| `app.js` 156.8 KB / `data.js` 159.6 KB 全局脚本 | 已迁移为 `assets/modules/` 原生 ES Modules（app/api/data/mcu_presets/svd_families/svd_extensions） | P1 前端模块化完成；器件库 JSON 按需加载列为后续优化 |
+| `KestrelGatewayHost.cs` 75.3 KB / `IProbeBackend.cs` 28.9 KB / `BuildArtifactParserEngine.cs` 28.1 KB | `KestrelGatewayHost.cs` 已缩至 6.6 KB（Domain Endpoints + Session/Lifecycle/Helpers partial）；探针拆为接口模型 + `JLinkProbeBackend` + `JLinkBusArbiter`；解析器拆为模型/接口 + ELF/MAP/HEX partial | P1 后端拆分完成（v4.35 / v4.37） |
+| `app.js` 156.8 KB / `data.js` 159.6 KB 全局脚本 | 已迁移为 `assets/js/` 原生 ES Modules；器件库拆为 `assets/data/catalog.json` + `assets/data/families/*.json`，选中器件族后异步加载并缓存；`WebAssets` 通配资源归一化释放 | P1 前端模块化与 JSON 按需加载完成（v4.37）；轮询迁至 `/ws/stream` 留待后续 |
 | 无测试工程 | 已建 `tests/ArmDebugPro.Core.Tests`（xUnit，28 项测试，含 `GatewaySecurityTests`）与 GitHub Actions CI | P2 单元测试/安全回归完成（v4.34 / v4.36） |
 | 打包 `*.zip` 未忽略 | 属实（工作区有 `ARMDebugPro.zip`） | `.gitignore` 已补 `*.zip` / `*.7z` / `*.tar.gz` |
 | 规格文档单文件 137 KB 且口径冲突 | 已拆分为 `spec-ui.md` / `devices.md` / `spec-api.md` / `CHANGELOG.md`，原文件保留为索引；7 处冲突已校准 | P0 文档规范化完成（v4.36） |
@@ -98,26 +98,19 @@ ARMDebugPro/
 
 ## 四、 阶段三（P1）：前端零构建模块化重构
 
-在不引入复杂 Node.js 打包工具链的前提下，利用现代 WebView2 / 浏览器原生支持的 **ES Modules (`<script type="module">`)** 拆分当前超过 324 KB 的 `app.js` 与 `data.js`：
+在不引入复杂 Node.js 打包工具链的前提下，利用现代 WebView2 / 浏览器原生支持的 **ES Modules (`<script type="module">`)** 拆分 `app.js` 与 `data.js`。目前已完成入口/通信/器件库拆分与 JSON 按需加载；页面组件后续可在不改变资源清单的前提下继续从 `main.js` 外移：
 
 ```text
 assets/
 ├── theme.css
 ├── data/
-│   ├── mcu_presets.js        # 芯片型号与内核基础参数（原 data.js 拆分）
-│   └── peripheral_templates.js
+│   ├── catalog.json          # 9 厂商 62 款芯片轻量目录（首屏加载）
+│   └── families/*.json       # 16 族外设/寄存器模板（按需 fetch 并缓存）
 └── js/
-    ├── main.js               # 应用初始化与事件总线入口
-    ├── api/
-    │   └── gatewayClient.js  # 统一封装 fetch 与 ApiEnvelope<T> 解包、断线重连
-    ├── state/
-    │   └── debugStore.js     # 集中管理探针连接态、Watch 变量列表与采样缓冲
-    └── components/
-        ├── watchTable.js     # 变量监控与类型解码视图
-        ├── waveformChart.js  # 实时波形绘制模块（使用 requestAnimationFrame 节流）
-        ├── svdViewer.js      # 外设寄存器位域解析与写回视图
-        ├── flashPanel.js     # 固件烧录进度与日志面板
-        └── serialConsole.js  # 串口终端渲染（虚拟列表避免长日志 DOM 卡顿）
+    ├── main.js               # 应用初始化与事件入口（后续可继续拆 pages/components）
+    ├── gatewayClient.js      # 统一封装 fetch 与 ApiEnvelope<T> 解包
+    ├── deviceData.js         # 目录/器件族按需加载、型号解析与 H7R/S 重建
+    └── svd_reg_factory.js    # 补充寄存器模板工厂
 ```
 
 **关键性能修复点**：
@@ -169,4 +162,7 @@ assets/
 - [x] 新增 `GatewaySecurityTests`（ReadOnly 写接口 403 / 无 Token 401 / 跨站 Origin 403 / session ACL）
 - [x] `/api/v1/system/status` 暴露合并读取统计，`watchReadEstimate()` 改按合并批次数计算周期下限
 - [x] 规格文档拆分为 `spec-ui.md` / `devices.md` / `spec-api.md` / `CHANGELOG.md` 并校准 7 处口径冲突
-- [x] 新增 `.github/workflows/release.yml`（`v*` 标签自动发布 `ARMDebugPro.exe`）
+- [x] 新增 `.github/workflows/release.yml`（`v*` 标签自动发布 `ARMDebugPro.exe` 与 `ARMDebugPro.exe.sha256`）
+- [x] 前端迁至 `assets/js/` 并将器件库拆为 `assets/data/catalog.json` + 16 个 `families/*.json` 按需加载
+- [x] `WebAssets` 改通配发现内嵌资源并归一化 Windows 递归目录反斜杠，缺失入口时显式失败
+- [x] 增加 `ParameterStore` 草稿持久化/恢复测试，验证 `.armproj` 可完整还原 `watch.pollIntervalMs`

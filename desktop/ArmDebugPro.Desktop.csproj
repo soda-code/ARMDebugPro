@@ -39,11 +39,11 @@
   <ItemGroup>
     <EmbeddedResource Include="..\index.html" LogicalName="web/index.html" />
     <EmbeddedResource Include="..\assets\theme.css" LogicalName="web/assets/theme.css" />
-    <EmbeddedResource Include="..\assets\modules\api.js" LogicalName="web/assets/modules/api.js" />
-    <EmbeddedResource Include="..\assets\modules\data.js" LogicalName="web/assets/modules/data.js" />
-    <EmbeddedResource Include="..\assets\modules\mcu_presets.js" LogicalName="web/assets/modules/mcu_presets.js" />
-    <EmbeddedResource Include="..\assets\modules\svd_families.js" LogicalName="web/assets/modules/svd_families.js" />
-    <EmbeddedResource Include="..\assets\modules\svd_extensions.js" LogicalName="web/assets/modules/svd_extensions.js" />
-    <EmbeddedResource Include="..\assets\modules\app.js" LogicalName="web/assets/modules/app.js" />
+    <EmbeddedResource Include="..\assets\js\**\*.js">
+      <LogicalName>web/assets/js/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\assets\data\**\*.json">
+      <LogicalName>web/assets/data/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 </Project>

@@ -53,13 +53,14 @@ ARMDebugPro/
 ├── index.html                          # Web UI 入口（单卡片前端）
 ├── assets/
 │   ├── theme.css                       # 主题样式
-│   └── modules/                        # 原生 ES Modules
-│       ├── app.js                      # 前端主逻辑（导入 data/api 模块）
-│       ├── api.js                      # 网关 HTTP 通信封装
-│       ├── data.js                     # ARM_DATA 聚合与器件解析
-│       ├── mcu_presets.js              # 芯片选型目录与族匹配规则
-│       ├── svd_families.js             # 内置 SVD 器件族与外设模板
-│       └── svd_extensions.js           # 扩展硬件寄存器库
+│   ├── js/                             # 原生 ES Modules（零构建）
+│   │   ├── main.js                     # 前端主逻辑入口
+│   │   ├── gatewayClient.js            # 网关 HTTP 通信封装
+│   │   ├── deviceData.js               # 器件目录/器件族 JSON 按需加载与型号解析
+│   │   └── svd_reg_factory.js          # H7R/S 补充寄存器模板工厂
+│   └── data/                           # 按需加载的静态器件库
+│       ├── catalog.json                # 9 厂商 62 款芯片轻量目录
+│       └── families/<family>.json      # 16 族外设寄存器模板（选中后异步 fetch 并缓存）
 ├── core/                               # ArmDebugPro.Core（net10.0 类库）
 │   ├── Gateway/                        # 本地网关宿主 + 按领域拆分的 Endpoint partial 类
 │   ├── Models/ApiEnvelope.cs           # 统一响应信封
@@ -70,7 +71,7 @@ ARMDebugPro/
 │   ├── StartupTrace.cs                 # 启动耗时追踪（ARMDEBUG_TRACE=1 开启）
 │   └── Program.cs
 ├── tests/                              # ArmDebugPro.Core.Tests（xUnit 核心单测）
-├── .github/workflows/ci.yml            # push / PR 自动构建与单测
+├── .github/workflows/                  # ci.yml（push/PR 构建单测）+ release.yml（v* 标签发布 exe + SHA-256）
 ├── docs/
 │   ├── armdebugpro_v4_12.md            # 规范文档索引与统一口径
 │   ├── spec-ui.md                      # 界面与交互规范

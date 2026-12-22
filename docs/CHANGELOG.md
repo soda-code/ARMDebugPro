@@ -63,12 +63,12 @@ ARMDebugPro.exe  (WinForms · net10.0-windows · win-x64 自包含单文件)
   <ItemGroup>
     <EmbeddedResource Include="..\index.html" LogicalName="web/index.html" />
     <EmbeddedResource Include="..\assets\theme.css" LogicalName="web/assets/theme.css" />
-    <EmbeddedResource Include="..\assets\modules\api.js" LogicalName="web/assets/modules/api.js" />
-    <EmbeddedResource Include="..\assets\modules\data.js" LogicalName="web/assets/modules/data.js" />
-    <EmbeddedResource Include="..\assets\modules\mcu_presets.js" LogicalName="web/assets/modules/mcu_presets.js" />
-    <EmbeddedResource Include="..\assets\modules\svd_families.js" LogicalName="web/assets/modules/svd_families.js" />
-    <EmbeddedResource Include="..\assets\modules\svd_extensions.js" LogicalName="web/assets/modules/svd_extensions.js" />
-    <EmbeddedResource Include="..\assets\modules\app.js" LogicalName="web/assets/modules/app.js" />
+    <EmbeddedResource Include="..\assets\js\**\*.js">
+      <LogicalName>web/assets/js/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\assets\data\**\*.json">
+      <LogicalName>web/assets/data/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 </Project>
 ```
@@ -144,6 +144,7 @@ dotnet publish desktop/ArmDebugPro.Desktop.csproj -c Release -o ./dist
 | 工程优化 v4.34 | 2026-12-22 | 1. 新增 `tests/ArmDebugPro.Core.Tests` xUnit 单元测试工程与 `.github/workflows/ci.yml`；2. `readIntervalMs` 从 `localStorage` 迁入 `ParameterStore.watch.pollIntervalMs`，兼容旧键一次性迁移；3. 网关启动支持端口占用时回退系统空闲端口，`session.json` 临时文件原子替换；4. 变量快照按内核与地址合并相邻读取区间（`WatchReadCoalescer`，`symbols.coalesceGapBytes`，默认 64 B），`watch/timing` 暴露 `rawVariableCount`/`coalescedBatchCount`/`savedReads`；5. 新增 `WatchReadCoalescer` 并配套测试 |
 | 结构重组 v4.35 | 2026-12-22 | 1. `KestrelGatewayHost` 改为 partial 类，按领域拆为 ParamProbe/FlashArtifact/Terminal/Watch/PeripheralMemory/Realtime 六个 Endpoint 文件；2. `IProbeBackend.cs` 拆为接口与模型、`JLinkProbeBackend.cs`、`JLinkBusArbiter.cs`；3. `BuildArtifactParserEngine` 拆出 `ArtifactModels.cs`、`IBuildArtifactParser.cs` 及 ELF/MAP/HEX 三个 partial 解析文件；4. 前端迁移至原生 ES Modules（`assets/modules/*.js`） |
 | 安全与文档规范化 v4.36 | 2026-12-22 | 1. `session.json` 写入前收紧 NTFS ACL（仅当前用户与 SYSTEM）；2. 新增 `GatewaySecurityTests`（ReadOnly 写接口 403、Bearer 401、跨站 Origin 403、session ACL）；3. `/api/v1/system/status` 暴露合并读取统计，`watchReadEstimate()` 改按合并批次数计算周期下限；4. 规格文档按 UI/设备/API/发布记录拆分为 4 份并校准 7 处口径冲突；5. 新增 `.github/workflows/release.yml`（`v*` 标签触发测试、单文件发布并上传 GitHub Release） |
+| 前端按需器件库与资源通配 v4.37 | 2026-12-22 | 1. 前端迁至 `assets/js/`：`main.js`、`gatewayClient.js`、`deviceData.js`、`svd_reg_factory.js`；2. 器件库拆为 `assets/data/catalog.json`（9 厂商 62 款）与 16 个 `assets/data/families/<id>.json`，首屏只拉目录，选中器件族后异步加载并缓存，H7R/S 解析结果保持 70 外设/814 寄存器；3. 修复模块拆分后 `mkReg` 未注入导致前端启动失败的问题；4. `ArmDebugPro.Desktop.csproj` 改为 `assets/js/**/*.js` 与 `assets/data/**/*.json` 通配内嵌，`WebAssets` 统一归一化 `%(RecursiveDir)` 反斜杠、递归创建目录并校验 `index.html` / `assets/js/main.js` 存在；5. `release.yml` 生成并上传 `ARMDebugPro.exe.sha256`；6. 新增 `ParameterStoreTests` 验证 `.armproj` 草稿可还原 `watch.pollIntervalMs`；7. `KestrelGatewayHost` 继续拆出 `Session` / `Lifecycle` / `Helpers` 三个 partial 文件，主文件收缩至 6.6 KB；8. 修正 `index.html` 标题与品牌提示仍显示 `V1.0.01.R` 的漂移，并新增 `VersionConsistencyTests` 防回归 |
 
 ## 当前已知边界与后续项
 

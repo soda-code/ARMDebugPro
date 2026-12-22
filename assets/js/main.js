@@ -1,9 +1,8 @@
-import { ARM_DATA } from "./data.js";
-import { createApi } from "./api.js";
+import { createApi } from "./gatewayClient.js";
+import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
 
-/* ARMDebugPro V1.0.01.R Single-Card Frontend Engine */
-(function () {
-  const { DEVICE_CATALOG, SVD_FAMILIES, resolveDeviceProfile } = ARM_DATA;
+/* ARMDebugPro V1.0.03.R Single-Card Frontend Engine */
+(async function () {
   const urlPort = new URLSearchParams(location.search).get("port") || "5080";
   const API_BASE = `http://127.0.0.1:${urlPort}`;
 
@@ -333,16 +332,17 @@ import { createApi } from "./api.js";
   }
 
   // --- Device Profile Pipeline (§2.4 / §3.3 / §7.1) ---
-  function applyDeviceProfile(deviceName) {
-    // 按「当前芯片型号」解析器件族与外设/寄存器清单（换芯片即换整套硬件寄存器）
-    const prof = resolveDeviceProfile(deviceName, customDevices);
+  async function applyDeviceProfile(deviceName) {
+    // 按「当前芯片型号」解析器件族；首次切到某族时按需加载 families/<id>.json 并缓存
+    const prof = await resolveDeviceProfile(deviceName, customDevices);
     state.device = deviceName;
     state.family = prof.family;
     state.svdMatched = prof.matched;
     state.svdPath = prof.svd;
-    state.svdPeripherals = JSON.parse(JSON.stringify(prof.peripherals));
-    state.svdSelectedPeriph = state.svdPeripherals[0].name;
-    state.svdSelectedReg = state.svdPeripherals[0].regs[0].name;
+    state.svdPeripherals = JSON.parse(JSON.stringify(prof.peripherals || []));
+    const firstP = state.svdPeripherals[0];
+    state.svdSelectedPeriph = firstP ? firstP.name : "";
+    state.svdSelectedReg = firstP && firstP.regs && firstP.regs[0] ? firstP.regs[0].name : "";
 
     document.getElementById("lblProbeSummary").textContent = state.connected
       ? `J-Link · ${state.iface} ${(state.speedKhz / 1000).toFixed(state.speedKhz % 1000 ? 1 : 0)}MHz`
@@ -438,10 +438,11 @@ import { createApi } from "./api.js";
   }
 
   let customDevices = loadCustomDevices();
-  const allDevices = () => [...DEVICE_CATALOG, ...customDevices];
+  const allDevices = () => [...getCatalog(), ...customDevices];
 
   // --- J-Flash Style Device Select Dialog (§2.4) ---
-  function openDeviceDialog() {
+  async function openDeviceDialog() {
+    await loadCatalog().catch(() => {});
     closePopovers();
     let selVendor = "ALL";
     let filterText = "";
@@ -524,12 +525,16 @@ import { createApi } from "./api.js";
           </div>
         </div>`;
 
-      const commit = () => {
+      const commit = async () => {
         state.iface = tmpIface;
         state.speedKhz = Math.max(1, Math.min(50000, parseInt(tmpSpeed, 10) || 4000));
-        applyDeviceProfile(selDevice);
         closeModal();
-        toast(`已切换目标芯片: ${selDevice} · 器件族 ${state.family} · ${state.svdPeripherals.length} 个外设 / ${state.svdPeripherals.reduce((n, p) => n + p.regs.length, 0)} 个寄存器`);
+        try {
+          await applyDeviceProfile(selDevice);
+          toast(`已切换目标芯片: ${selDevice} · 器件族 ${state.family} · ${state.svdPeripherals.length} 个外设 / ${state.svdPeripherals.reduce((n, p) => n + p.regs.length, 0)} 个寄存器`);
+        } catch (e) {
+          toast(`切换器件失败: ${e && e.message ? e.message : e}`);
+        }
       };
 
       host.querySelector("#devClose").onclick = closeModal;
@@ -555,7 +560,7 @@ import { createApi } from "./api.js";
           const name = btn.dataset.delDev;
           customDevices = customDevices.filter(d => d.device !== name);
           persistCustomDevices(customDevices);
-          if (selDevice === name) selDevice = DEVICE_CATALOG[0].device;
+          if (selDevice === name) selDevice = (getCatalog()[0] && getCatalog()[0].device) || "STM32H7R7L8";
           toast(`已删除自定义型号: ${name}`);
           renderDlg();
         };
@@ -1120,7 +1125,7 @@ import { createApi } from "./api.js";
     // SVD 尚未导入时退回当前器件的内置外设描述，保证收集列表不为空
     const periphs = (state.svdPeripherals && state.svdPeripherals.length)
       ? state.svdPeripherals
-      : ((SVD_FAMILIES[state.family] || SVD_FAMILIES.stm32h7).peripherals || []);
+      : [];
     periphs.forEach(p => {
       const base = parseInt(String(p.base || "0x0").replace(/^0x/i, ""), 16) || 0;
       (p.regs || []).forEach(r => {
@@ -1157,7 +1162,7 @@ import { createApi } from "./api.js";
       { label: "操作：选择目标芯片 (J-Flash 风格)", kw: "device chip mcu 芯片", run: openDeviceDialog },
       { label: "操作：停止 / 运行目标内核", kw: "stop halt run 停止", run: toggleCoreRun },
       { label: "操作：硬件复位目标芯片", kw: "reset 复位", run: () => { api("POST", "/api/v1/core/control", { action: "reset" }); toast("已执行硬件复位"); } },
-      { label: "操作：切换 SWD 速率为 10 MHz", kw: "10m speed swd", run: () => { state.speedKhz = 10000; applyDeviceProfile(state.device); toast("SWD 速率已设为 10 MHz"); } },
+      { label: "操作：切换 SWD 速率为 10 MHz", kw: "10m speed swd", run: async () => { state.speedKhz = 10000; await applyDeviceProfile(state.device); toast("SWD 速率已设为 10 MHz"); } },
       { label: "操作：切换安全门禁为 AllowList", kw: "allowlist security 安全", run: () => { state.securityMode = "AllowList"; toast("安全门禁已切换为 AllowList"); renderPage(); } }
     ];
     // 硬件寄存器索引：Ctrl+K 里直接搜 全部硬件寄存器（外设.寄存器 / 0x 地址 / 寄存器名）
@@ -3420,8 +3425,9 @@ import { createApi } from "./api.js";
   // 串口 / RS485 终端增量拉取（仅在打开状态发起请求）
   setInterval(pollSerial, 700);
 
-  // Boot
-  applyDeviceProfile(state.device);
+  // Boot：先加载轻量目录与当前器件族 JSON，再渲染首屏
+  await loadCatalog();
+  await applyDeviceProfile(state.device);
   updateCoreUi();
   // 同步后端已保存的符号源优先级（旧配置可能仍是 ElfFirst/MapFirst；网关未就绪时短暂重试）
   // 启动即拉一次编译产物摘要，让底栏「符号」刷新时间有初始值

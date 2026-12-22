@@ -22,4 +22,4 @@
 | 窗口圆角 | Windows 11 使用 DWM 原生圆角；Windows 10 使用 `CreateRoundRectRgn + SetWindowRgn` 按 DPI 兜底 |
 | 默认符号源优先级 | `Auto`（ELF 优先、MAP 补齐） |
 | H7R/S 内置外设模型 | `70 外设 / 814 寄存器`（H743 基础模板 `47 / 669`） |
-| 前端入口 | 原生 ES Modules：`assets/modules/app.js`（由 `index.html` 以 `type="module"` 加载） |
+| 前端入口 | 原生 ES Modules：`assets/js/main.js`（由 `index.html` 以 `type="module"` 加载），器件库为 `assets/data/catalog.json` + `assets/data/families/<family>.json` 按需加载 |

@@ -136,7 +136,7 @@
 
 **型号 → 器件族 / 外置 SVD → 外设/寄存器** 映射机制：
 1. **优先加载外置 `.svd`**：当 `symbols.svdPath` 指向磁盘上存在的合法 CMSIS-SVD `.svd` 文件时，由 `SvdDynamicLoader` 解析全部外设与位域并缓存；
-2. **回退内置器件族库 (`assets/modules/mcu_presets.js`、`svd_families.js`、`svd_extensions.js`)**：当未指定外部 `.svd` 或处于联机查询前时，通过 `DEVICE_CATALOG`（选型库，**9 厂商 62 款**）→ `resolveDeviceProfile()`（型号正则 `SVD_FAMILY_RULES` + 选型库内核兜底）→ `SVD_FAMILIES`（族定义，**16 族 / 292 组外设 / 3746 个寄存器模板**，含真实位域与枚举）实例化外设清单；STM32H7R/H7S 型号再经 `buildH7rsPeripherals()` 按 RM0477 地址表重建为 **70 外设 / 814 寄存器**。
+2. **回退内置器件族库（按需 JSON：`assets/data/catalog.json` + `assets/data/families/<family>.json`）**：首屏仅加载 `catalog.json`（**9 厂商 62 款**轻量目录）；`assets/js/deviceData.js` 的 `resolveDeviceProfile()` 先用型号正则 `SVD_FAMILY_RULES` 与选型库内核兜底确定器件族，再异步 `fetch` 对应族 JSON（**16 族 / 292 组外设 / 3746 个寄存器模板**，含真实位域与枚举）并缓存到 `Map`；STM32H7R/H7S 型号再经 `buildH7rsPeripherals()` 按 RM0477 地址表重建为 **70 外设 / 814 寄存器**。
 
 | 器件族 (`family`) | 覆盖型号（示例） | 内置 SVD | 首屏星标外设 / 基地址 | 内置外设 / 寄存器数 |
 | :--- | :--- | :--- | :--- | :--- |
