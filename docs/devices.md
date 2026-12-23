@@ -11,7 +11,7 @@
 为保障前后端契约一致并支持脱机验证，在 `ARMDebugPro.Core` 内部建立 `IProbeBackend` 抽象层：
 * **双模启动参数 (`--mock` / `--hardware`)**：默认以真机模式启动；当未连接物理探针或传入 `--mock` 时，无缝切换至与内置仿真总线行为一致的 Mock 后端（内置仿真片内/片外 Flash 存储区与虚拟内存映射，支持模拟烧录进度与内存读写回显；即使在 `--mock` 模式下，`BuildArtifactParserEngine` 依然执行真实的本地 `.elf`/`.axf`/`.out`/`.map`/`.hex` 文件解析与符号搜索添加），使自动化 UI 冒烟测试与脱机演示无需维护两套逻辑。
 * **动态 DLL 目录加载**：真机模式下按 `probe.dllDir` 优先加载指定目录内的 `JLink_x64.dll`（64 位进程优先）或 `JLinkARM.dll`，目录为空时回退至系统 PATH 与 SEGGER 默认安装目录；加载前校验架构位数（x64）与导出符号完整性，失败时返回 `INVALID_DLL_DIR`。
-* **低内存器件连接策略**：J-Link DLL（实测 V9.70）执行具体芯片型号选择时会加载约 150 MB 器件库，日常调试连接优先通过 `JLinkLowMemoryDeviceMap`（覆盖内置目录 60 款 Cortex-M 器件）映射为通用 `Cortex-Mx` 内核选择；通用内核连接失败时自动回退到 `probe.device` 精确型号。`JLinkProbeBackend` 在加载 DLL 后通过 `JLINKARM_SetErrorOutHandler` / `JLINKARM_SetWarnOutHandler` 接管错误与警告输出，不再弹出 J-Link 原生模态对话框。
+* **低内存器件连接策略**：J-Link DLL（实测 V9.70）执行具体芯片型号选择时会加载约 150 MB 器件库，日常调试连接优先通过 `JLinkLowMemoryDeviceMap`（覆盖内置目录 60 款 Cortex-M 器件）映射为通用 `Cortex-Mx` 内核选择；通用内核连接失败时自动回退到 `probe.device` 精确型号。`JLinkProbeBackend` 在加载 DLL 后通过 `JLINKARM_SetErrorOutHandler` / `JLINKARM_SetWarnOutHandler` 接管错误与警告输出；由于 `InitTarget()` 脚本错误、`CPU_REG_Set()` 寄存器告警等硬性错误会绕过回调直接弹出原生模态框（阻塞界面），因此在每次 `JLINKARM_Open()` **之前**执行 SEGGER 官方 GUI 抑制命令 `SuppressGUI 1` + `SuppressControlPanel`，从根源确保 DLL 全程不弹出任何原生对话框，连接/烧录失败仅以返回文本与日志反馈。
 * **USB/SWD 物理通道隔离与断线重连状态机**：
   * `JLinkBusArbiter` 独占专用高优先级操作系统线程（`ThreadPriority.AboveNormal`），严禁线程池任务直接调用 `JLinkARM.dll` 非线程安全 API。
   * 探针生命周期状态机：`Disconnected` → `Connecting` → `Connected_Running` / `Connected_Halted` / `Connected_Fault` → `Reconnecting`（烧录期间由 `FlashProgrammerEngine.IsBusy` 串行化：并发读写直接返回 `FLASH_EXCLUSIVE_BUSY`，烧录结束后释放）。

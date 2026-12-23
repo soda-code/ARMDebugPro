@@ -3517,7 +3517,18 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
   document.getElementById("btnWinMin").onclick = () => postHost("win.minimize");
   document.getElementById("btnWinMax").onclick = () => postHost("win.toggleMaximize");
   document.getElementById("btnWinClose").onclick = () => postHost("win.close");
-  document.getElementById("topbar").addEventListener("dblclick", (e) => { if (e.target.id === "topbar") postHost("win.toggleMaximize"); });
+  // 无边框窗口拖动：WebView2 不识别 -webkit-app-region，改为在顶栏空白区域发送 win.drag，
+  // 由宿主调用 ReleaseCapture + WM_NCLBUTTONDOWN(HT_CAPTION) 进入系统原生拖动循环。
+  const topbar = document.getElementById("topbar");
+  const topbarControlSelector = "button, input, select, textarea, a, [role='button'], .pill-split, .win-ctrls, .popover, .modal";
+  topbar.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || e.target.closest(topbarControlSelector)) return;
+    postHost("win.drag");
+  });
+  topbar.addEventListener("dblclick", (e) => {
+    if (e.target.closest(topbarControlSelector)) return;
+    postHost("win.toggleMaximize");
+  });
 
   document.querySelectorAll(".navi").forEach(b => b.onclick = () => switchPage(b.dataset.page));
   document.addEventListener("click", (e) => {

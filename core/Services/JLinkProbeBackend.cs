@@ -351,9 +351,28 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         }
     }
 
+    /// <summary>
+    /// 在 <c>JLINKARM_Open()</c> 之前执行 GUI 抑制命令，这是 SEGGER 官方推荐做法：
+    /// <list type="bullet">
+    /// <item><c>SuppressGUI 1</c>：让 J-Link DLL 全程不弹出任何原生模态框——包括 InitTarget()
+    /// 脚本错误、CPU_REG_Set() 寄存器告警等，错误只经错误回调/日志返回，避免阻塞或卡死界面。</item>
+    /// <item><c>SuppressControlPanel</c>：不显示 J-Link 控制面板窗口。</item>
+    /// </list>
+    /// 这两个命令必须在每次 Open 之前重新设置（Close 之后配置会复位）。
+    /// 返回码忽略：部分旧版本 DLL 可能不支持个别命令，但至少 SuppressGUI 会尽量生效。
+    /// </summary>
+    private void ApplyGuiSuppressionLocked()
+    {
+        if (_exec is null) return;
+        try { Exec("SuppressGUI 1"); } catch { /* ignore */ }
+        try { Exec("SuppressControlPanel"); } catch { /* ignore */ }
+    }
+
     private (bool Ok, string Message) OpenConnectAttemptLocked(string selectedDevice, string iface, int speedKhz, bool resetUnderConnect)
     {
         _state = ProbeLifecycleState.Connecting;
+        // 关键：SuppressGUI 必须在 Open 之前执行，否则连接失败时 J-Link 会弹原生模态框
+        ApplyGuiSuppressionLocked();
         _open!.Invoke();
 
         var err = Exec($"device = {selectedDevice}");

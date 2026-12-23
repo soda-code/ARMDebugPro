@@ -52,10 +52,9 @@ html, body {
   border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between;
   padding-left: 8px; gap: 8px;
-  -webkit-app-region: drag;
 }
 .topbar-left, .topbar-mid, .topbar-right {
-  display: flex; align-items: center; gap: 6px; -webkit-app-region: no-drag;
+  display: flex; align-items: center; gap: 6px;
 }
 .brand-badge {
   width: 22px; height: 22px; border-radius: var(--r-2);
