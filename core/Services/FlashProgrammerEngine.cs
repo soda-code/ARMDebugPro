@@ -132,50 +132,68 @@ public sealed class FlashProgrammerEngine
 
             tempHex = prep.TempFile;
             var backend = _arbiter.Backend;
-            var (eraseOk, eraseErr) = eraseMode == "Chip"
-                ? await Task.Run(() => backend.EraseChip())
-                : (true, null);
-            if (!eraseOk)
+            var jlink = backend as JLinkProbeBackend;
+            if (jlink is not null)
             {
-                var msg = $"全片擦除失败：{eraseErr}";
-                return (false, ErrorCodes.FlashEraseFailed, msg, new { message = msg });
-            }
-
-            ProgressPct = 5;
-            var (dlOk, dlErr) = await Task.Run(() => backend.DownloadFile(prep.FilePath, prep.Address));
-            if (!dlOk)
-            {
-                var msg = $"程序下载失败：{dlErr}";
-                return (false, ErrorCodes.FlashProgramFailed, msg, new
+                // 烧录/擦除期间切到用户所选真实器件以启用 J-Link 内置 Flash 算法，完成后恢复低内存内核连接
+                var (exactOk, exactErr) = jlink.EnterExactDeviceMode();
+                if (!exactOk)
                 {
-                    message = msg,
+                    var exactMsg = $"切换烧录器件失败：{exactErr}";
+                    return (false, ErrorCodes.FlashProgramFailed, exactMsg, new { message = exactMsg });
+                }
+            }
+            try
+            {
+                var (eraseOk, eraseErr) = eraseMode == "Chip"
+                    ? await Task.Run(() => backend.EraseChip())
+                    : (true, null);
+                if (!eraseOk)
+                {
+                    var msg = $"全片擦除失败：{eraseErr}";
+                    return (false, ErrorCodes.FlashEraseFailed, msg, new { message = msg });
+                }
+
+                ProgressPct = 5;
+                var (dlOk, dlErr) = await Task.Run(() => backend.DownloadFile(prep.FilePath, prep.Address));
+                if (!dlOk)
+                {
+                    var msg = $"程序下载失败：{dlErr}";
+                    return (false, ErrorCodes.FlashProgramFailed, msg, new
+                    {
+                        message = msg,
+                        filePath = artifactPath,
+                        targetScope,
+                        eraseMode
+                    });
+                }
+
+                // 下载完成后按需复位运行，否则保持暂停
+                if (resetAndRun)
+                    backend.CoreControl("reset");
+                else
+                    backend.CoreControl("halt");
+
+                ProgressPct = 100;
+                var okMsg = $"下载完成：{Path.GetFileName(artifactPath)}（{prep.Description}，{prep.Bytes} B）";
+                return (true, null, okMsg, new
+                {
+                    message = okMsg,
                     filePath = artifactPath,
+                    downloadFile = Path.GetFileName(prep.FilePath),
+                    bytes = prep.Bytes,
+                    segments = prep.Segments,
                     targetScope,
-                    eraseMode
+                    eraseMode,
+                    verify,
+                    resetAndRun,
+                    engine = "JLinkNative"
                 });
             }
-
-            // 下载完成后按需复位运行，否则保持暂停
-            if (resetAndRun)
-                backend.CoreControl("reset");
-            else
-                backend.CoreControl("halt");
-
-            ProgressPct = 100;
-            var okMsg = $"下载完成：{Path.GetFileName(artifactPath)}（{prep.Description}，{prep.Bytes} B）";
-            return (true, null, okMsg, new
+            finally
             {
-                message = okMsg,
-                filePath = artifactPath,
-                downloadFile = Path.GetFileName(prep.FilePath),
-                bytes = prep.Bytes,
-                segments = prep.Segments,
-                targetScope,
-                eraseMode,
-                verify,
-                resetAndRun,
-                engine = "JLinkNative"
-            });
+                jlink?.ExitExactDeviceMode();
+            }
         }
         finally
         {

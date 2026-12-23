@@ -302,8 +302,14 @@ internal sealed class MainForm : Form
                 additionalBrowserArguments:
                     "--disable-features=msSmartScreenProtection,TranslateUI " +
                     "--disable-background-networking " +
+                    "--disable-component-update " +
+                    "--disable-sync " +
+                    "--disable-domain-reliability " +
                     "--disable-extensions " +
                     "--disable-gpu " +
+                    "--metrics-recording-only " +
+                    "--js-flags=--max-old-space-size=64 " +
+                    "--optimize-for-size " +
                     "--renderer-process-limit=1")
             {
                 AreBrowserExtensionsEnabled = false

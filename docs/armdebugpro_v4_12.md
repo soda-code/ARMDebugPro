@@ -23,3 +23,4 @@
 | 默认符号源优先级 | `Auto`（ELF 优先、MAP 补齐） |
 | H7R/S 内置外设模型 | `70 外设 / 814 寄存器`（H743 基础模板 `47 / 669`） |
 | 前端入口 | 原生 ES Modules：`assets/js/main.js`（由 `index.html` 以 `type="module"` 加载），器件库为 `assets/data/catalog.json` + `assets/data/families/<family>.json` 按需加载 |
+| 探针连接与低内存策略 | 日常调试使用通用 Cortex 内核连接（覆盖 60 款 Cortex-M 映射），烧录/擦除临时切换 `probe.device` 精确型号；J-Link 错误/警告回调接管，无原生模态弹窗 |

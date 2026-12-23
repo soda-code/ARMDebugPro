@@ -12,8 +12,8 @@
 | 归档内含 `core/obj/`、`desktop/obj/` | 两者均在 `.gitignore` 中，未跟踪 | 无需 `git rm`；`scripts/build.ps1` 已加 `dotnet clean` |
 | `KestrelGatewayHost.cs` 75.3 KB / `IProbeBackend.cs` 28.9 KB / `BuildArtifactParserEngine.cs` 28.1 KB | `KestrelGatewayHost.cs` 已缩至 6.6 KB（Domain Endpoints + Session/Lifecycle/Helpers partial）；探针拆为接口模型 + `JLinkProbeBackend` + `JLinkBusArbiter`；解析器拆为模型/接口 + ELF/MAP/HEX partial | P1 后端拆分完成（v4.35 / v4.37） |
 | `app.js` 156.8 KB / `data.js` 159.6 KB 全局脚本 | 已迁移为 `assets/js/` 原生 ES Modules；器件库拆为 `assets/data/catalog.json` + `assets/data/families/*.json`，选中器件族后异步加载并缓存；`WebAssets` 通配资源归一化释放 | P1 前端模块化与 JSON 按需加载完成（v4.37）；轮询迁至 `/ws/stream` 留待后续 |
-| 无测试工程 | 已建 `tests/ArmDebugPro.Core.Tests`（xUnit，38 项测试，含 `GatewaySecurityTests`、动态端口回退、合并读取边界、最小 ELF 节表解析与参数迁移测试）与 GitHub Actions CI | P2 单元测试/安全回归完成（v4.34 / v4.36 / v4.38 / v4.39） |
-| 桌面常驻内存偏高 | Workstation GC + `runtimeconfig.template.json` 低内存 GC 配置；WebView2 精简参数 + 最小化挂起；ELF 按需流式解析 + `SymtabOnly` + LOH 压缩；前端波形 TypedArray 环形缓冲与器件族单族缓存；新增 `--headless` | 内存优化完成（v4.39） |
+| 无测试工程 | 已建 `tests/ArmDebugPro.Core.Tests`（xUnit，51 项测试，含 `GatewaySecurityTests`、动态端口回退、合并读取边界、最小 ELF 节表解析、参数迁移与探针低内存器件映射测试）与 GitHub Actions CI | P2 单元测试/安全回归完成（v4.34 / v4.36 / v4.38 / v4.39 / v4.40） |
+| 桌面常驻内存偏高 | Workstation GC + `runtimeconfig.template.json` 低内存 GC 配置；WebView2 精简参数 + 最小化挂起；ELF 按需流式解析 + `SymtabOnly` + LOH 压缩；前端波形 TypedArray 环形缓冲与器件族单族缓存；探针日常连接使用通用 Cortex 内核、烧录时再切精确器件；新增 `--headless` | 内存优化完成（v4.39 / v4.40）；桌面进程 Private ~72 MB（Working Set ~123 MB），WebView2 Private ~108 MB |
 | 打包 `*.zip` 未忽略 | 属实（工作区有 `ARMDebugPro.zip`） | `.gitignore` 已补 `*.zip` / `*.7z` / `*.tar.gz` |
 | 规格文档单文件 137 KB 且口径冲突 | 已拆分为 `spec-ui.md` / `devices.md` / `spec-api.md` / `CHANGELOG.md`，原文件保留为索引；7 处冲突已校准 | P0 文档规范化完成（v4.36） |
 

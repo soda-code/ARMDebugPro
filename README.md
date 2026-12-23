@@ -42,7 +42,7 @@
 
 - **运行时**：.NET 10（`net10.0` / `net10.0-windows`）
 - **桌面宿主**：WinForms + Microsoft.WebView2，前端资源内嵌进程序集，运行时按构建/资源哈希释放到 `%LOCALAPPDATA%\ARMDebugPro\web\<BuildHash>\` 并以虚拟主机 `https://armdebugpro.test` 加载
-- **核心服务**：ASP.NET Core Kestrel 本地网关（默认仅监听 `127.0.0.1:5080`）、`JLinkBusArbiter` 单通道时间片总线仲裁、`BuildArtifactParserEngine` 多格式编译产物解析、`SvdDynamicLoader`、`FlashProgrammerEngine`、`EdgeRuleEngine`、`ParameterStore`、RTT/串口/网络终端服务
+- **核心服务**：ASP.NET Core Kestrel 本地网关（默认仅监听 `127.0.0.1:5080`）、`JLinkBusArbiter` 单通道时间片总线仲裁、`BuildArtifactParserEngine` 多格式编译产物解析、`SvdDynamicLoader`、`FlashProgrammerEngine`、`EdgeRuleEngine`、`ParameterStore`、RTT/串口/网络终端服务；探针日常调试采用通用 Cortex 内核低内存连接，执行烧录/擦除时自动切回所选芯片精确型号并在完成后恢复
 - **外部接口**：REST `/api/v1/*`、WebSocket `/ws/stream`、MCP `/mcp`
 
 ### 运行模式

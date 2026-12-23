@@ -11,6 +11,7 @@
 为保障前后端契约一致并支持脱机验证，在 `ARMDebugPro.Core` 内部建立 `IProbeBackend` 抽象层：
 * **双模启动参数 (`--mock` / `--hardware`)**：默认以真机模式启动；当未连接物理探针或传入 `--mock` 时，无缝切换至与内置仿真总线行为一致的 Mock 后端（内置仿真片内/片外 Flash 存储区与虚拟内存映射，支持模拟烧录进度与内存读写回显；即使在 `--mock` 模式下，`BuildArtifactParserEngine` 依然执行真实的本地 `.elf`/`.axf`/`.out`/`.map`/`.hex` 文件解析与符号搜索添加），使自动化 UI 冒烟测试与脱机演示无需维护两套逻辑。
 * **动态 DLL 目录加载**：真机模式下按 `probe.dllDir` 优先加载指定目录内的 `JLink_x64.dll`（64 位进程优先）或 `JLinkARM.dll`，目录为空时回退至系统 PATH 与 SEGGER 默认安装目录；加载前校验架构位数（x64）与导出符号完整性，失败时返回 `INVALID_DLL_DIR`。
+* **低内存器件连接策略**：J-Link DLL（实测 V9.70）执行具体芯片型号选择时会加载约 150 MB 器件库，日常调试连接优先通过 `JLinkLowMemoryDeviceMap`（覆盖内置目录 60 款 Cortex-M 器件）映射为通用 `Cortex-Mx` 内核选择；通用内核连接失败时自动回退到 `probe.device` 精确型号。`JLinkProbeBackend` 在加载 DLL 后通过 `JLINKARM_SetErrorOutHandler` / `JLINKARM_SetWarnOutHandler` 接管错误与警告输出，不再弹出 J-Link 原生模态对话框。
 * **USB/SWD 物理通道隔离与断线重连状态机**：
   * `JLinkBusArbiter` 独占专用高优先级操作系统线程（`ThreadPriority.AboveNormal`），严禁线程池任务直接调用 `JLinkARM.dll` 非线程安全 API。
   * 探针生命周期状态机：`Disconnected` → `Connecting` → `Connected_Running` / `Connected_Halted` / `Connected_Fault` → `Reconnecting`（烧录期间由 `FlashProgrammerEngine.IsBusy` 串行化：并发读写直接返回 `FLASH_EXCLUSIVE_BUSY`，烧录结束后释放）。
@@ -27,7 +28,7 @@
 #### 4.3 片内/片外 Flash 编程引擎 (`FlashProgrammerEngine`)
 
 * **双引擎协同架构**：
-  * **片内 Flash 引擎**：调用 J-Link 原生 Flash 下载接口（`JLINKARM_BeginDownload` / `JLINKARM_EndDownload`），接收 `BuildArtifactParserEngine` 提取的连续烧录块，支持多镜像合并（如 AMP 双核双 Bank 固件）及智能扇区对比跳过未变更块。
+  * **片内 Flash 引擎**：调用 J-Link 原生 Flash 下载接口（`JLINK_DownloadFile` / `JLINK_EraseChip`），接收 `BuildArtifactParserEngine` 提取的连续烧录块，支持多镜像合并（如 AMP 双核双 Bank 固件）及智能扇区对比跳过未变更块。烧录/擦除由 `FlashProgrammerEngine` 通过 `EnterExactDeviceMode/ExitExactDeviceMode` 引用计数会话临时切换回 `probe.device` 精确型号以加载正确 Flash 算法，流程结束或异常时恢复低内存通用内核连接。
   * **片外 Flash 算法引擎（CMSIS `.flm` Loader）**：复用 `BuildArtifactParserEngine` 解析标准 ARM CMSIS-Pack `.flm`（ELF 格式）算法文件，提取 `Init`、`UnInit`、`EraseSector`、`EraseChip`、`ProgramPage`、`Verify` 函数入口与 `FlashDevice` 描述结构体，将其动态加载至经过芯片 SRAM 边界校验的 `algoRamStart..algoRamStart+algoRamSize` 工作区中运行。
   * **安全与边界硬约束**：
     1. 加载 `.flm` 前校验 `FlashDevice` 结构体签名及目标算法 RAM 区间是否完全落入当前芯片合法可执行 SRAM 范围内，越界立即拒绝并返回 `INVALID_FLM_ALGO`；

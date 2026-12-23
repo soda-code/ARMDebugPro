@@ -80,16 +80,18 @@
 | 方法与路径 | 功能说明 | 请求体 / 返回说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/system/status` | 获取全局硬件与仲裁器遥测 | 返回探针列表（含 SN 与当前加载的 J-Link DLL 版本）、连接态与烧录进度百分比、目标芯片、已加载编译产物摘要、各 AMP 内核状态（`Running`/`Halted`/`Held`/`HardFault`）、`swdLoadPct` 及各模块实测采样率（Hz） |
-| `POST /api/v1/probe/connect` | 连接目标芯片 | `{"resetUnderConnect": false}` |
+| `POST /api/v1/probe/connect` | 连接目标芯片（日常调试使用通用 Cortex 内核低内存连接；失败自动回退精确型号，连接成功后默认暂停内核） | `{"resetUnderConnect": false}` |
 | `POST /api/v1/probe/disconnect` | 断开探针连接 | `{}` |
 | `POST /api/v1/core/control` | 内核运行与硬件复位控制（支持指定 AMP 核心） | `{"action": "halt" \| "stop" \| "run" \| "step" \| "reset" \| "resetAndHalt", "coreIndex": 0, "syncAllCores": false}`（`stop` 与 `halt` 等价，均对应界面 `⏹ 停止` 动作；`reset` 对应 J-Link 浮层 `↻ 硬件复位`） |
 | `GET /api/v1/flash/algorithms` | 查询片内 Flash 分区及可用片外 `.flm` 算法列表 | 返回当前芯片片内 Flash 几何参数（起止地址/扇区大小）、合法 SRAM 算法边界及内置/已加载片外 Flash Loader 信息 |
-| `POST /api/v1/flash/program` | **执行片内/片外 Flash 程序下载与校验** | `{"targetScope": "All" \| "InternalOnly" \| "ExternalOnly", "eraseMode": "Sector", "verify": true, "resetAndRun": true}`（`IsBusy` 串行化，烧录期间并发读写返回 `FLASH_EXCLUSIVE_BUSY`） |
-| `POST /api/v1/flash/erase` | 独立擦除片内或片外 Flash 区域 | `{"targetScope": "ExternalOnly", "eraseMode": "Chip"}` 或 `{"targetScope": "InternalOnly", "startAddress": "0x08000000", "length": 131072}` |
+| `POST /api/v1/flash/program` | **执行片内/片外 Flash 程序下载与校验**（烧录期间临时切换为精确器件型号，完成后恢复低内存连接） | `{"targetScope": "All" \| "InternalOnly" \| "ExternalOnly", "eraseMode": "Sector", "verify": true, "resetAndRun": true}`（`IsBusy` 串行化，烧录期间并发读写返回 `FLASH_EXCLUSIVE_BUSY`） |
+| `POST /api/v1/flash/erase` | 独立擦除片内或片外 Flash 区域（临时切换为精确器件型号，完成后恢复低内存连接） | `{"targetScope": "ExternalOnly", "eraseMode": "Chip"}` 或 `{"targetScope": "InternalOnly", "startAddress": "0x08000000", "length": 131072}` |
 | `POST /api/v1/rules` | 注册端侧 `<2ms` 硬件保护规则 | `{"id": "ovp_guard", "condition": "watch.i_phase_a > 25.0", "debounceSamples": 3, "hysteresis": 1.0, "cooldownMs": 1000, "actions": ["core.halt", "svd.snapshot:TIM1", "diagnostics.run"]}` |
 | `GET /api/v1/rules` | 查询已注册保护规则及触发历史 | 返回规则状态、触发次数及最近触发时间戳 |
 | `POST /api/v1/recorder/export` | 导出 `.armrec` 离线录制包 | `{"lastMs": 5000, "outputPath": "D:/Logs/fault_capture.armrec"}` |
 | `POST /api/v1/recorder/load` | 加载 `.armrec` 进入离线回放 | `{"filePath": "D:/Logs/fault_capture.armrec"}` |
+
+* **探针低内存与对话框策略**：`POST /api/v1/probe/connect` 优先以通用 Cortex 内核连接（`JLinkLowMemoryDeviceMap` 覆盖 60 款内置 Cortex-M 器件），避免 J-Link DLL 加载完整型号库；通用内核失败时自动回退精确型号，连接成功后默认暂停内核。`POST /api/v1/flash/program` 与 `POST /api/v1/flash/erase` 通过精确器件引用计数会话临时切换为 `probe.device`，流程结束或异常时恢复低内存连接。J-Link DLL 的错误/警告输出由回调接管，所有失败统一通过 JSON 信封返回，不弹出原生模态对话框。
 
 #### 10.2 编译产物解析与符号检视接口 (`/api/v1/artifacts`)
 

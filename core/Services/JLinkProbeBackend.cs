@@ -44,6 +44,12 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     private delegate int DownloadFileFn(IntPtr filePath, uint address);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int EraseChipFn();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void OutHandlerFn(IntPtr message);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void SetOutHandlerFn(IntPtr handler);
+
+    private static readonly OutHandlerFn NoopOutHandler = _ => { };
 
     private readonly object _sync = new();
     private readonly ParameterStore _params;
@@ -52,6 +58,14 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     private nint _handle = nint.Zero;
     private string _dllPath = "";
     private ProbeLifecycleState _state = ProbeLifecycleState.Disconnected;
+    private string _requestedDevice = "";
+    private string _connectedDevice = "";
+    private string _lowMemoryDevice = "";
+    private string _lastIface = "SWD";
+    private int _lastSpeedKhz = 4000;
+    private bool _usingExactDevice;
+    private bool _exactModeSwitchedFromGeneric;
+    private int _exactDeviceRefs;
 
     private OpenFn? _open;
     private CloseFn? _close;
@@ -72,6 +86,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     private WriteRegFn? _writeReg;
     private DownloadFileFn? _downloadFile;
     private EraseChipFn? _eraseChip;
+    private SetOutHandlerFn? _setErrorOutHandler;
+    private SetOutHandlerFn? _setWarnOutHandler;
 
     private long _readCount;
     private long _readCountInWindow;
@@ -203,6 +219,19 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                 // J-Link 原生下载/擦除接口：由 SEGGER DLL 按当前 device 选择 Flash 算法
                 _downloadFile = Bind<DownloadFileFn>(handle, "JLINK_DownloadFile");
                 _eraseChip = Bind<EraseChipFn>(handle, "JLINK_EraseChip");
+                _setErrorOutHandler = Bind<SetOutHandlerFn>(handle, "JLINKARM_SetErrorOutHandler");
+                _setWarnOutHandler = Bind<SetOutHandlerFn>(handle, "JLINKARM_SetWarnOutHandler");
+                // 将 J-Link 错误/警告重定向到空回调，避免 DLL 弹出原生模态框阻塞界面
+                try
+                {
+                    var noopPtr = Marshal.GetFunctionPointerForDelegate(NoopOutHandler);
+                    _setErrorOutHandler?.Invoke(noopPtr);
+                    _setWarnOutHandler?.Invoke(noopPtr);
+                }
+                catch
+                {
+                    // 旧版 DLL 可能缺少回调设置接口，忽略
+                }
                 return (true, $"✓ 已加载 {Path.GetFileName(path)}");
             }
             catch
@@ -284,54 +313,34 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                     }
                 }
 
-                _state = ProbeLifecycleState.Connecting;
+                _requestedDevice = device.Trim();
+                _lastIface = iface;
+                _lastSpeedKhz = speedKhz;
+                _lowMemoryDevice = JLinkLowMemoryDeviceMap.TryGetGenericCoreDevice(_requestedDevice) ?? "";
 
-                _open!.Invoke();
-
-                var err = Exec($"device = {device}");
-                if (err is not null)
+                // 优先用通用 Cortex 内核连接，避免具体型号触发 J-Link 加载上百 MB 器件库；
+                // 通用内核连接失败时自动回退到精确型号，兼容需要特殊连接时序的芯片。
+                if (_lowMemoryDevice.Length > 0)
                 {
+                    var coreAttempt = OpenConnectAttemptLocked(_lowMemoryDevice, iface, speedKhz, resetUnderConnect);
+                    if (coreAttempt.Ok)
+                    {
+                        _connectedDevice = _lowMemoryDevice;
+                        _usingExactDevice = false;
+                        // 与具体型号连接后的默认暂停行为保持一致，确保寄存器/内存检查立即可用
+                        try { _halt?.Invoke(); } catch { /* ignore */ }
+                        _state = ProbeLifecycleState.ConnectedHalted;
+                        return (true, $"J-Link connected: {device} via {iface} @ {speedKhz} kHz · {LoadedDllVersion}");
+                    }
                     SafeClose();
-                    return (false, err);
                 }
 
-                if (_tifSelect is not null)
-                {
-                    int tif = iface.Equals("JTAG", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
-                    _tifSelect(tif);
-                }
+                var exactAttempt = OpenConnectAttemptLocked(_requestedDevice, iface, speedKhz, resetUnderConnect);
+                if (!exactAttempt.Ok)
+                    return (false, exactAttempt.Message);
 
-                _setSpeed?.Invoke((uint)Math.Clamp(speedKhz, 100, 50000));
-
-                // 目标未上电时 DLL 内部可能长时间重试，这里加超时保护，避免界面与网关请求一起卡死
-                int timeoutMs = Math.Clamp(_params.Get("probe.connectTimeoutMs", 8000), 1000, 60000);
-                var connectTask = Task.Run(() => _connect!.Invoke());
-                if (!connectTask.Wait(timeoutMs))
-                {
-                    SafeClose();
-                    return (false, $"J-Link 连接超时（{timeoutMs} ms）：目标未响应，请检查供电与 SWDIO/SWCLK/GND 接线");
-                }
-
-                int rc = connectTask.Result;
-                if (rc < 0)
-                {
-                    SafeClose();
-                    return (false, $"J-Link 握手失败 (code {rc})：请检查目标供电、SWDIO/SWCLK/GND 接线与芯片型号 {device}");
-                }
-
-                if (resetUnderConnect)
-                {
-                    _reset?.Invoke();
-                    _halt?.Invoke();
-                    _state = ProbeLifecycleState.ConnectedHalted;
-                }
-                else
-                {
-                    _state = (_isHalted?.Invoke() ?? 0) == 1
-                        ? ProbeLifecycleState.ConnectedHalted
-                        : ProbeLifecycleState.ConnectedRunning;
-                }
-
+                _connectedDevice = _requestedDevice;
+                _usingExactDevice = true;
                 return (true, $"J-Link connected: {device} via {iface} @ {speedKhz} kHz · {LoadedDllVersion}");
             }
             catch (Exception ex)
@@ -339,6 +348,139 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                 SafeClose();
                 return (false, $"J-Link 初始化异常: {ex.Message}");
             }
+        }
+    }
+
+    private (bool Ok, string Message) OpenConnectAttemptLocked(string selectedDevice, string iface, int speedKhz, bool resetUnderConnect)
+    {
+        _state = ProbeLifecycleState.Connecting;
+        _open!.Invoke();
+
+        var err = Exec($"device = {selectedDevice}");
+        if (err is not null)
+        {
+            SafeClose();
+            return (false, err);
+        }
+
+        if (_tifSelect is not null)
+        {
+            int tif = iface.Equals("JTAG", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+            _tifSelect(tif);
+        }
+
+        _setSpeed?.Invoke((uint)Math.Clamp(speedKhz, 100, 50000));
+
+        // 目标未上电时 DLL 内部可能长时间重试，这里加超时保护，避免界面与网关请求一起卡死
+        int timeoutMs = Math.Clamp(_params.Get("probe.connectTimeoutMs", 8000), 1000, 60000);
+        var connectTask = Task.Run(() => _connect!.Invoke());
+        if (!connectTask.Wait(timeoutMs))
+        {
+            SafeClose();
+            return (false, $"J-Link 连接超时（{timeoutMs} ms）：目标未响应，请检查供电与 SWDIO/SWCLK/GND 接线");
+        }
+
+        int rc = connectTask.Result;
+        if (rc < 0)
+        {
+            SafeClose();
+            return (false, $"J-Link 握手失败 (code {rc})：请检查目标供电、SWDIO/SWCLK/GND 接线与芯片型号 {_requestedDevice}");
+        }
+
+        if (resetUnderConnect)
+        {
+            _reset?.Invoke();
+            _halt?.Invoke();
+            _state = ProbeLifecycleState.ConnectedHalted;
+        }
+        else
+        {
+            _state = (_isHalted?.Invoke() ?? 0) == 1
+                ? ProbeLifecycleState.ConnectedHalted
+                : ProbeLifecycleState.ConnectedRunning;
+        }
+        return (true, "");
+    }
+
+    /// <summary>
+    /// 进入"精确器件"烧录会话（引用计数，可嵌套）：若当前是低内存通用内核连接，
+    /// 会关闭并以用户配置的真实芯片型号重新连接，使 JLINK_DownloadFile / EraseChip 使用正确的 Flash 算法。
+    /// </summary>
+    public (bool Ok, string? Error) EnterExactDeviceMode()
+    {
+        lock (_sync)
+        {
+            return EnterExactDeviceModeLocked();
+        }
+    }
+
+    private (bool Ok, string? Error) EnterExactDeviceModeLocked()
+    {
+        if (_state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
+            return (false, "TARGET_DISCONNECTED");
+        if (_exactDeviceRefs > 0)
+        {
+            _exactDeviceRefs++;
+            return (true, null);
+        }
+
+        if (_usingExactDevice || string.IsNullOrWhiteSpace(_requestedDevice)
+            || _lowMemoryDevice.Length == 0
+            || _requestedDevice.Equals(_connectedDevice, StringComparison.OrdinalIgnoreCase))
+        {
+            _usingExactDevice = true;
+            _exactModeSwitchedFromGeneric = false;
+            _exactDeviceRefs = 1;
+            return (true, null);
+        }
+
+        var iface = _lastIface;
+        var speed = _lastSpeedKhz;
+        SafeClose();
+        var attempt = OpenConnectAttemptLocked(_requestedDevice, iface, speed, resetUnderConnect: false);
+        if (!attempt.Ok)
+        {
+            // 精确器件连接失败时尽力恢复低内存连接，避免调试会话就此断开
+            var restore = OpenConnectAttemptLocked(_lowMemoryDevice, iface, speed, resetUnderConnect: false);
+            if (restore.Ok)
+            {
+                _connectedDevice = _lowMemoryDevice;
+                _usingExactDevice = false;
+            }
+            return (false, attempt.Message);
+        }
+
+        _connectedDevice = _requestedDevice;
+        _usingExactDevice = true;
+        _exactModeSwitchedFromGeneric = true;
+        _exactDeviceRefs = 1;
+        return (true, null);
+    }
+
+    /// <summary>退出精确器件烧录会话；最后一个引用释放时恢复低内存通用内核连接。</summary>
+    public void ExitExactDeviceMode()
+    {
+        lock (_sync)
+        {
+            ExitExactDeviceModeLocked();
+        }
+    }
+
+    private void ExitExactDeviceModeLocked()
+    {
+        if (_exactDeviceRefs <= 0) return;
+        _exactDeviceRefs--;
+        if (_exactDeviceRefs > 0) return;
+        if (!_exactModeSwitchedFromGeneric) return;
+
+        var iface = _lastIface;
+        var speed = _lastSpeedKhz;
+        SafeClose();
+        var restore = OpenConnectAttemptLocked(_lowMemoryDevice, iface, speed, resetUnderConnect: false);
+        if (restore.Ok)
+        {
+            _connectedDevice = _lowMemoryDevice;
+            _usingExactDevice = false;
         }
     }
 
@@ -378,6 +520,10 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         }
         _state = ProbeLifecycleState.Disconnected;
         _watchHz = 0;
+        _connectedDevice = "";
+        _usingExactDevice = false;
+        _exactModeSwitchedFromGeneric = false;
+        _exactDeviceRefs = 0;
     }
 
     public bool PollConnection()
@@ -646,6 +792,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
 
         lock (_sync)
         {
+            var (exactOk, exactErr) = EnterExactDeviceModeLocked();
+            if (!exactOk) return (false, exactErr);
             try
             {
                 // 下载前先暂停内核，避免运行中的 CPU 干扰 Flash 编程
@@ -668,6 +816,10 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
             {
                 return (false, $"JLINK_DOWNLOAD_FAILED: {ex.Message}");
             }
+            finally
+            {
+                ExitExactDeviceModeLocked();
+            }
         }
     }
 
@@ -680,6 +832,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
 
         lock (_sync)
         {
+            var (exactOk, exactErr) = EnterExactDeviceModeLocked();
+            if (!exactOk) return (false, exactErr);
             try
             {
                 _halt?.Invoke();
@@ -692,6 +846,10 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
             catch (Exception ex)
             {
                 return (false, $"JLINK_ERASE_FAILED: {ex.Message}");
+            }
+            finally
+            {
+                ExitExactDeviceModeLocked();
             }
         }
     }
