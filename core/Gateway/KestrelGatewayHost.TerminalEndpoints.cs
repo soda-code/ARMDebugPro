@@ -28,13 +28,36 @@ public sealed partial class KestrelGatewayHost
             new { id = 1, name = "Ch1 Motor Telemetry", active = false }
         }));
 
-        app.MapGet("/api/v1/rtt/logs", () => Ok(_rttLogs.ToArray()));
+        // GET /rtt/logs?channel&levels&regex&sinceSeq&limit —— 支持按通道/等级/正则/序号增量/条数过滤（§10.3）
+        app.MapGet("/api/v1/rtt/logs", (int? channel, string? levels, string? regex, long? sinceSeq, int? limit) =>
+        {
+            IEnumerable<RttLogEntry> q = _rttLogs;
+            if (sinceSeq is long s0) q = q.Where(e => e.Seq > s0);
+            if (channel is int chn) q = q.Where(e => e.Ch == chn);
+            if (!string.IsNullOrWhiteSpace(levels))
+            {
+                var set = levels.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                .Select(x => x.ToUpperInvariant()).ToHashSet();
+                q = q.Where(e => set.Contains((e.Level ?? "").ToUpperInvariant()));
+            }
+            if (!string.IsNullOrWhiteSpace(regex))
+            {
+                System.Text.RegularExpressions.Regex? re = null;
+                try { re = new System.Text.RegularExpressions.Regex(regex, System.Text.RegularExpressions.RegexOptions.IgnoreCase); }
+                catch { re = null; }
+                if (re is not null) q = q.Where(e => re!.IsMatch(e.Text ?? ""));
+            }
+            var list = q.ToList();
+            int lim = Math.Clamp(limit ?? 500, 1, 5000);
+            if (list.Count > lim) list = list.Skip(list.Count - lim).ToList(); // 只保留最新 limit 条
+            return Ok(list);
+        });
 
         app.MapPost("/api/v1/rtt/send", async (HttpContext ctx) =>
         {
             var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
             string text = body.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
-            _rttLogs.Enqueue(new { seq = _rttSeq++, ts = DateTime.Now.ToString("HH:mm:ss.fff"), ch = 0, level = "INFO", text = $">> {text}" });
+            _rttLogs.Enqueue(new RttLogEntry(_rttSeq++, DateTime.Now.ToString("HH:mm:ss.fff"), 0, "INFO", $">> {text}"));
             return Ok(new { sent = true, text });
         });
 

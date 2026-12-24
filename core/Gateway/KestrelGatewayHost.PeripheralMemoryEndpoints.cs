@@ -104,8 +104,65 @@ public sealed partial class KestrelGatewayHost
             });
         });
 
-        app.MapGet("/api/v1/memory/search", (string startAddress, int? length, string pattern) =>
-            Ok(new { startAddress, length = length ?? 1024, pattern, matches = Array.Empty<string>() }));
+        app.MapGet("/api/v1/memory/search", (string startAddress, int? length, string pattern, string? encoding, bool? bypassXipGuard) =>
+        {
+            if (!TryParseAddress(startAddress, out ulong addr))
+                return Fail(400, ErrorCodes.InvalidParamRange, "Invalid 'startAddress'（0x 十六进制）。");
+            if (string.IsNullOrEmpty(pattern))
+                return Fail(400, ErrorCodes.InvalidParamRange, "Missing 'pattern'.");
+
+            int len = Math.Clamp(length ?? 1024, 1, 16384);
+            if (addr >= 0x90000000UL && addr < 0xA0000000UL &&
+                _params.Get("mem.xipGuardEnabled", true) && !(bypassXipGuard ?? false))
+            {
+                return Fail(409, ErrorCodes.XipNotMapped, "External memory controller not in XIP Memory-Mapped mode.");
+            }
+
+            bool hexMode = string.Equals(encoding, "hex", StringComparison.OrdinalIgnoreCase)
+                || pattern.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            byte[] needle;
+            if (hexMode)
+            {
+                // 先剥离 0x/0X 前缀，避免前缀中的 '0' 参与长度计算（"0x0000" 应视为 2 字节）
+                var body = pattern.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? pattern[2..]
+                    : pattern;
+                // 忽略分隔符（空格/下划线/短横线等非十六进制字符）
+                var clean = new string(body.Where(Uri.IsHexDigit).ToArray());
+                if (clean.Length == 0 || clean.Length % 2 != 0)
+                    return Fail(400, ErrorCodes.InvalidParamRange, "HEX pattern 长度必须为非零偶数（0x 前缀不计入，例：0x0000 / FFFF / DE AD BE EF）。");
+                needle = Convert.FromHexString(clean);
+            }
+            else
+            {
+                needle = Encoding.UTF8.GetBytes(pattern);
+            }
+
+            var (ok, data, err) = _arbiter.Backend.ReadMemory(addr, len, 0);
+            if (!ok) return Fail(409, err ?? ErrorCodes.MemoryAccessFault, "Memory search read failed.");
+
+            const int MaxMatches = 1024;
+            var matches = new List<string>();
+            for (int i = 0; i + needle.Length <= data.Length && matches.Count < MaxMatches; i++)
+            {
+                bool hit = true;
+                for (int j = 0; j < needle.Length; j++)
+                {
+                    if (data[i + j] != needle[j]) { hit = false; break; }
+                }
+                if (hit) matches.Add($"0x{addr + (ulong)i:X8}");
+            }
+
+            return Ok(new
+            {
+                startAddress = $"0x{addr:X8}",
+                length = data.Length,
+                pattern,
+                encoding = hexMode ? "hex" : "text",
+                matchCount = matches.Count,
+                matches
+            });
+        });
 
         app.MapPost("/api/v1/memory/write", async (HttpContext ctx) =>
         {
@@ -148,7 +205,27 @@ public sealed partial class KestrelGatewayHost
                 callStack = Array.Empty<object>()
             });
         });
-        app.MapGet("/api/v1/diagnostics/report", () => Ok(new { health = "Healthy", lastCheck = DateTimeOffset.UtcNow }));
+        app.MapGet("/api/v1/diagnostics/report", () =>
+        {
+            if (_arbiter.Backend.State is ProbeLifecycleState.Disconnected)
+                return Ok(new { health = "Unknown", reason = ErrorCodes.TargetDisconnected, cfsr = (string?)null, hfsr = (string?)null, lastCheck = DateTimeOffset.UtcNow });
+
+            uint ReadScb(ulong addr)
+            {
+                var (ok, data, _) = _arbiter.Backend.ReadMemory(addr, 4, 0);
+                return ok && data.Length >= 4 ? BitConverter.ToUInt32(data, 0) : 0u;
+            }
+
+            uint cfsr = ReadScb(0xE000ED28);
+            uint hfsr = ReadScb(0xE000ED2C);
+            return Ok(new
+            {
+                cfsr = $"0x{cfsr:X8}",
+                hfsr = $"0x{hfsr:X8}",
+                health = (cfsr | hfsr) == 0 ? "Healthy" : "Fault",
+                lastCheck = DateTimeOffset.UtcNow
+            });
+        });
         app.MapGet("/api/v1/audit/logs", () => Ok(_auditLogs.ToArray()));
     }
 }

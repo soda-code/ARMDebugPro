@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -15,6 +16,7 @@ internal sealed class MainForm : Form
     private AppServices? _services;
     private bool _webViewSuspended;
     private bool _suspendInFlight;
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingConfirms = new();
 
     private const int WM_GETMINMAXINFO = 0x0024;
     private const int WM_NCCALCSIZE = 0x0083;
@@ -297,6 +299,8 @@ internal sealed class MainForm : Form
         {
             // 三条重活并行：界面资源写盘、Chromium 环境创建、后台服务（J-Link DLL + 网关）构建。
             // 离线本地工具不需要 SmartScreen、翻译、扩展与后台联网，限制渲染进程数并关闭扩展进一步压降常驻内存。
+            // 关闭后台定时器/渲染节流：窗口未聚焦或最小化时，人工确认框仍需立即渲染并回传 ack，
+            // 否则 WebView2 会把前端 setTimeout 与渲染降频，导致确认框延迟弹出或「已弹出」回执丢失。
             var webDirTask = Task.Run(WebAssets.ExtractToVersionedFolder);
             var envOptions = new CoreWebView2EnvironmentOptions(
                 additionalBrowserArguments:
@@ -307,6 +311,9 @@ internal sealed class MainForm : Form
                     "--disable-domain-reliability " +
                     "--disable-extensions " +
                     "--disable-gpu " +
+                    "--disable-background-timer-throttling " +
+                    "--disable-renderer-backgrounding " +
+                    "--disable-backgrounding-occluded-windows " +
                     "--metrics-recording-only " +
                     "--js-flags=--max-old-space-size=64 " +
                     "--optimize-for-size " +
@@ -336,6 +343,7 @@ internal sealed class MainForm : Form
 
             // 网关通常在这之前已就绪（后台线程与 Chromium 启动并行），此处等待成本接近于零
             _services = await _servicesTask;
+            _services.Gateway.HumanActionConfirmer = ConfirmHumanActionAsync;
             await _services.Gateway.StartAsync();
             StartupTrace.Mark("gateway-started");
 
@@ -396,6 +404,21 @@ internal sealed class MainForm : Form
                     PostReply(reqId, new { path = selected });
                     break;
                 }
+                case "ui.confirm.reply":
+                {
+                    var cid = doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+                    bool confirmed = doc.RootElement.TryGetProperty("confirmed", out var cf) && cf.GetBoolean();
+                    if (!string.IsNullOrEmpty(cid) && _pendingConfirms.TryRemove(cid, out var tcs))
+                        tcs.TrySetResult(confirmed);
+                    break;
+                }
+                case "ui.confirm.shown":
+                {
+                    var sid = doc.RootElement.TryGetProperty("id", out var sEl) ? sEl.GetString() : null;
+                    if (!string.IsNullOrEmpty(sid) && _pendingConfirms.ContainsKey(sid))
+                        _services?.Gateway.LogAudit("UI", "INFO", "人工确认框已在界面弹出（等待人工操作）。");
+                    break;
+                }
             }
         }
         catch { /* ignore malformed web messages */ }
@@ -406,6 +429,67 @@ internal sealed class MainForm : Form
         if (string.IsNullOrEmpty(reqId)) return;
         var json = JsonSerializer.Serialize(new { type = "bridge.reply", reqId, payload });
         _webView.CoreWebView2?.PostWebMessageAsJson(json);
+    }
+
+    /// <summary>网关「人工操作确认」回调：把确认框推到 WebView2 界面并等待人工点按；超时自动放行。</summary>
+    private Task<HumanActionConfirmResult> ConfirmHumanActionAsync(HumanActionConfirmRequest req)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var id = "cf-" + Guid.NewGuid().ToString("N");
+        _pendingConfirms[id] = tcs;
+
+        void Push()
+        {
+            try
+            {
+                var json = JsonSerializer.Serialize(new
+                {
+                    type = "ui.confirm",
+                    id,
+                    kind = req.Kind,
+                    title = req.Title,
+                    message = req.Message,
+                    confirmText = req.ConfirmText ?? "确定",
+                    cancelText = req.CancelText ?? "取消",
+                    timeoutMs = req.TimeoutMs,
+                    variables = (req.Variables ?? Array.Empty<HumanActionVariableSnapshot>()).Select(v => new
+                    {
+                        name = v.Name,
+                        address = v.Address,
+                        type = v.Type,
+                        expect = v.Expect,
+                        compare = v.Compare,
+                        display = v.Display,
+                        value = v.Value,
+                        valid = v.Valid,
+                        status = v.Status,
+                        error = v.Error,
+                        source = v.Source
+                    }).ToArray()
+                });
+                _webView.CoreWebView2?.PostWebMessageAsJson(json);
+            }
+            catch { /* 界面不可用时按超时放行 */ }
+        }
+
+        if (_webView.IsHandleCreated && _webView.InvokeRequired) _webView.BeginInvoke(Push);
+        else Push();
+
+        return AwaitHumanConfirmAsync(id, tcs, req.TimeoutMs);
+    }
+
+    private async Task<HumanActionConfirmResult> AwaitHumanConfirmAsync(
+        string id, TaskCompletionSource<bool> tcs, int timeoutMs)
+    {
+        var timeout = Task.Delay(Math.Max(1000, timeoutMs));
+        var done = await Task.WhenAny(tcs.Task, timeout);
+        if (done == timeout)
+        {
+            _pendingConfirms.TryRemove(id, out _);
+            return new HumanActionConfirmResult(true, true, "timeout");
+        }
+        var confirmed = await tcs.Task;
+        return new HumanActionConfirmResult(confirmed, false, confirmed ? "confirmed" : "cancelled");
     }
 
     protected override void Dispose(bool disposing)

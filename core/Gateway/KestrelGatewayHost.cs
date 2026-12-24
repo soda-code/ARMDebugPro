@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ArmDebugPro.Core.Models;
 using ArmDebugPro.Core.Services;
 using Microsoft.AspNetCore.Builder;
@@ -46,6 +47,14 @@ public sealed record WatchedSymbolItem(
     bool IsComposite = false,
     IReadOnlyList<WatchedSymbolField>? Fields = null);
 
+/// <summary>一条 RTT 终端日志。字段名固定小写，保持与前端既有契约一致。</summary>
+public sealed record RttLogEntry(
+    [property: JsonPropertyName("seq")] long Seq,
+    [property: JsonPropertyName("ts")] string Ts,
+    [property: JsonPropertyName("ch")] int Ch,
+    [property: JsonPropertyName("level")] string Level,
+    [property: JsonPropertyName("text")] string Text);
+
 public sealed partial class KestrelGatewayHost : IAsyncDisposable
 {
     /// <summary>
@@ -78,7 +87,7 @@ public sealed partial class KestrelGatewayHost : IAsyncDisposable
     private long _lastCoalescedBatchCount;
     private long _lastRawVariableCount;
     private readonly ConcurrentQueue<object> _auditLogs = new();
-    private readonly ConcurrentQueue<object> _rttLogs = new();
+    private readonly ConcurrentQueue<RttLogEntry> _rttLogs = new();
     private readonly SerialTerminalService _serial = new();
     private readonly NetTerminalService _net = new();
     private readonly string _bearerToken;
@@ -156,6 +165,7 @@ private void SeedInitialWatchAndRtt()
         MapWatchEndpoints(app);
         MapPeripheralMemoryEndpoints(app);
         MapRealtimeEndpoints(app);
+        MapUserConfirmEndpoints(app);
     }
 
 

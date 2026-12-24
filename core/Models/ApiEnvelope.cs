@@ -34,6 +34,7 @@ public static class ErrorCodes
     public const string RegisterIndexOutOfRange = "ARM_REG_INDEX_OUT_OF_RANGE";
     public const string RegisterWriteUnsupported = "ARM_REG_WRITE_UNSUPPORTED";
     public const string RuleExpressionInvalid = "RULE_EXPRESSION_INVALID";
+    public const string ConfirmFailed = "CONFIRM_FAILED";
 }
 
 public sealed record ApiError(

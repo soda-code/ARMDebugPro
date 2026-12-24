@@ -170,7 +170,7 @@ public sealed class ParameterStore
         Register(new("logs.pollIntervalMs", "int", 100, Min: 10, Max: 1000));
         Register(new("gateway.port", "int", 5080, Min: 1024, Max: 65535));
         Register(new("gateway.securityMode", "string", "ReadOnly", AllowedValues: new[] { "ReadOnly", "AllowList", "FullAutomation" }));
-        Register(new("ui.activePage", "string", "rtt", AllowedValues: new[] { "rtt", "watch", "svd", "memory", "flash", "diag", "settings" }));
+        Register(new("ui.activePage", "string", "rtt", AllowedValues: new[] { "rtt", "watch", "svd", "memory", "flash", "net", "diag", "settings" }));
         Register(new("ui.sidebarCollapsed", "bool", false));
         Register(new("ui.sidebarGrouped", "bool", true));
         Register(new("ui.navShortcutsEnabled", "bool", true));

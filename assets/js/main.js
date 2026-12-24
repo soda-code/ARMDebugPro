@@ -325,8 +325,106 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
       if (msg && msg.type === "bridge.reply" && pendingReplies.has(msg.reqId)) {
         pendingReplies.get(msg.reqId)(msg.payload);
         pendingReplies.delete(msg.reqId);
+      } else if (msg && msg.type === "ui.confirm") {
+        showHumanConfirm(msg);
       }
     });
+  }
+
+  // --- 人工操作确认弹框（host 推送 ui.confirm；回传 ui.confirm.reply）---
+  // 用于测试流程中「按键/刷卡/触摸屏/重启」等需人工完成的检查点。超时自动放行（confirmed=true）。
+  // msg.variables 为弹框时刻从目标实时读取的现场变量（名称/地址/类型/当前值/期望/状态），供人工结合真实值判断。
+  function showHumanConfirm(msg) {
+    const prev = document.getElementById("hcConfirmRoot");
+    if (prev) prev.remove();
+    const id = msg.id;
+    const confirmText = msg.confirmText || "确定";
+    const cancelText = msg.cancelText || "取消";
+    const kindLabel = ({ button: "按键操作", card: "刷卡操作", touch: "触摸屏操作", restart: "重启操作" })[msg.kind] || "人工操作";
+    const vars = Array.isArray(msg.variables) ? msg.variables.filter((v) => v && typeof v === "object") : [];
+    const statusLabel = { OK: "读取正常", MISMATCH: "不符合预期", READ_FAILED: "读取失败", UNRESOLVED: "符号未解析" };
+    const statusStyle = {
+      OK: "background:#ecfdf5;color:#047857;",
+      MISMATCH: "background:#fef2f2;color:#b91c1c;",
+      READ_FAILED: "background:#fffbeb;color:#b45309;",
+      UNRESOLVED: "background:#f1f5f9;color:#475569;"
+    };
+    const compareOp = { ne: "!=", gt: ">", lt: "<", ge: ">=", le: "<=", contains: "包含" };
+    const badCount = vars.filter((v) => v.status && v.status !== "OK").length;
+    const varsHtml = vars.length === 0 ? "" : `
+            <div style="margin-top:14px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+              <div style="padding:8px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;display:flex;align-items:center;justify-content:space-between;">
+                <span style="font-size:12px;font-weight:600;color:#334155;">现场变量（弹框时刻实时读取）</span>
+                <span style="font-size:12px;color:${badCount ? "#b45309" : "#047857"};">${badCount ? badCount + " 项需关注" : "全部读取正常"}</span>
+              </div>
+              <table style="width:100%;border-collapse:collapse;font-size:12px;">
+                <thead>
+                  <tr style="background:#f8fafc;color:#64748b;">
+                    <th style="text-align:left;padding:6px 10px;font-weight:500;">变量</th>
+                    <th style="text-align:left;padding:6px 10px;font-weight:500;">当前值</th>
+                    <th style="text-align:left;padding:6px 10px;font-weight:500;">期望</th>
+                    <th style="text-align:left;padding:6px 10px;font-weight:500;">状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${vars.map((v) => {
+                    const st = v.status || (v.valid ? "OK" : "READ_FAILED");
+                    const style = statusStyle[st] || statusStyle.OK;
+                    const op = compareOp[v.compare] || "";
+                    const expectText = v.expect == null || v.expect === ""
+                      ? "—"
+                      : (op ? op + " " : "") + String(v.expect);
+                    const display = v.display == null ? "--" : String(v.display);
+                    const sub = [v.address, v.type].filter(Boolean).join(" · ");
+                    return `<tr style="border-top:1px solid #f1f5f9;">
+                      <td style="padding:6px 10px;color:#1e293b;word-break:break-all;">${escapeHtml(v.name || "")}${sub ? `<div style="font-size:11px;color:#94a3b8;">${escapeHtml(sub)}</div>` : ""}</td>
+                      <td style="padding:6px 10px;color:#0f172a;font-family:Consolas,monospace;">${escapeHtml(display)}</td>
+                      <td style="padding:6px 10px;color:#475569;font-family:Consolas,monospace;">${escapeHtml(expectText)}</td>
+                      <td style="padding:6px 10px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;white-space:nowrap;${style}">${escapeHtml(statusLabel[st] || st)}</span></td>
+                    </tr>`;
+                  }).join("")}
+                </tbody>
+              </table>
+              <div style="padding:8px 12px;font-size:11px;color:#94a3b8;border-top:1px solid #f1f5f9;">点击「${escapeHtml(confirmText)}」后系统会再次读取变量并校验期望值。</div>
+            </div>`;
+    let done = false;
+    let timer = null;
+    const root = document.createElement("div");
+    root.id = "hcConfirmRoot";
+    root.innerHTML = `
+      <div style="position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;z-index:10050;">
+        <div role="dialog" aria-modal="true" style="width:${vars.length ? 560 : 460}px;max-width:92vw;max-height:86vh;overflow:auto;background:#fff;border-radius:12px;box-shadow:0 20px 50px rgba(0,0,0,.28);">
+          <div style="padding:16px 20px;background:#eff6ff;border-bottom:1px solid #dbeafe;display:flex;align-items:center;gap:10px;">
+            <span style="width:26px;height:26px;border-radius:50%;background:#2563eb;color:#fff;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;">!</span>
+            <div>
+              <div style="font-size:15px;font-weight:600;color:#1e293b;">需要人工操作</div>
+              <div style="font-size:12px;color:#64748b;">${escapeHtml(kindLabel)}</div>
+            </div>
+          </div>
+          <div style="padding:18px 20px;">
+            <div style="font-size:14px;font-weight:600;color:#1e293b;margin-bottom:8px;">${escapeHtml(msg.title || kindLabel)}</div>
+            <div style="font-size:13px;line-height:1.7;color:#475569;white-space:pre-wrap;">${escapeHtml(msg.message || "")}</div>
+            ${varsHtml}
+            <div style="margin-top:14px;font-size:12px;color:#94a3b8;">完成上述操作后点击「${escapeHtml(confirmText)}」。</div>
+          </div>
+          <div style="padding:12px 20px;border-top:1px solid #eef2f7;display:flex;justify-content:flex-end;gap:10px;">
+            <button type="button" data-hc="cancel" style="height:34px;padding:0 16px;border:1px solid #cbd5e1;background:#fff;color:#334155;border-radius:8px;cursor:pointer;font-size:13px;">${escapeHtml(cancelText)}</button>
+            <button type="button" data-hc="ok" style="height:34px;padding:0 16px;border:0;background:#2563eb;color:#fff;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;">${escapeHtml(confirmText)}</button>
+          </div>
+        </div>
+      </div>`;
+    document.body.appendChild(root);
+    try { postHost("ui.confirm.shown", { id }); } catch (e) { /* ignore */ }
+    function reply(confirmed) {
+      if (done) return;
+      done = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      try { postHost("ui.confirm.reply", { id, confirmed }); } catch (e) { /* ignore */ }
+      if (root && root.parentNode) root.parentNode.removeChild(root);
+    }
+    root.querySelector('[data-hc="ok"]').addEventListener("click", () => reply(true));
+    root.querySelector('[data-hc="cancel"]').addEventListener("click", () => reply(false));
+    if (msg.timeoutMs) timer = setTimeout(() => reply(true), msg.timeoutMs);
   }
 
   const api = createApi(API_BASE);
