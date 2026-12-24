@@ -94,6 +94,7 @@ public sealed partial class KestrelGatewayHost : IAsyncDisposable
     private readonly string? _sessionDirectory;
     private readonly string? _staticWebRoot;
     private WebApplication? _app;
+    private readonly CancellationTokenSource _shutdownCts = new();
     private int _boundPort;
     private long _rttSeq = 1;
 
@@ -173,10 +174,17 @@ private void SeedInitialWatchAndRtt()
     {
         try { _serial.Dispose(); } catch { /* ignore */ }
         try { _net.Dispose(); } catch { /* ignore */ }
+        // 通知所有长连接（/ws/stream 等）立即退出，避免 Kestrel 优雅停止一直等待连接关闭
+        try { _shutdownCts.Cancel(); } catch { /* ignore */ }
         if (_app is not null)
         {
-            await _app.StopAsync();
-            await _app.DisposeAsync();
+            // 优雅停止限时 2 秒；超时后直接进入 DisposeAsync 强制释放，确保关闭流程有界
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await _app.StopAsync(cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { /* 超时强制释放 */ }
+            catch { /* 关闭期异常不阻断退出 */ }
+            try { await _app.DisposeAsync().ConfigureAwait(false); }
+            catch { /* 关闭期异常不阻断退出 */ }
         }
     }
 }

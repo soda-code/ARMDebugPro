@@ -32,11 +32,34 @@ internal static class Program
             return built;
         });
 
-        using var form = new MainForm(services);
+        var form = new MainForm(services);
         StartupTrace.Mark("form-constructed");
 
         Application.Run(form);
         StartupTrace.Mark("message-loop-exited");
+
+        // 先释放窗口与 WebView2（关闭渲染进程及其到网关的长连接），再释放后台服务。
+        // 服务释放在后台线程进行且有界等待：界面线程同步等待 Kestrel 停止会被 WebView2
+        // 持有的 /ws/stream 长连接卡住，导致点击 X 后进程退不掉。
+        try { form.Dispose(); } catch { /* 关闭期异常不阻断退出 */ }
+        try
+        {
+            var disposeTask = Task.Run(() =>
+            {
+                try
+                {
+                    if (services.Wait(3000) && services.Status == TaskStatus.RanToCompletion)
+                        services.Result.Dispose();
+                }
+                catch { /* 关闭期异常不阻断退出 */ }
+            });
+            if (!disposeTask.Wait(TimeSpan.FromSeconds(5)))
+                StartupTrace.Mark("services-dispose-timeout");
+        }
+        catch { /* 关闭期异常不阻断退出 */ }
+        StartupTrace.Mark("process-exit");
+        // 兜底：即使仍有非后台线程（如 J-Link 原生线程）未结束也确保进程退出
+        Environment.Exit(0);
     }
 
     /// <summary>

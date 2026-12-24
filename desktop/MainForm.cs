@@ -251,6 +251,17 @@ internal sealed class MainForm : Form
         }
     }
 
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // 窗口关闭时释放所有等待人工确认的请求，避免后台确认接口一直阻塞到超时
+        foreach (var key in _pendingConfirms.Keys)
+        {
+            if (_pendingConfirms.TryRemove(key, out var tcs))
+                tcs.TrySetResult(false);
+        }
+        base.OnFormClosing(e);
+    }
+
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
@@ -494,24 +505,15 @@ internal sealed class MainForm : Form
 
     protected override void Dispose(bool disposing)
     {
+        // 注意：后台服务（探针/网关）的释放不在这里同步执行。
+        // 界面线程上同步等待 Kestrel 停止会与 WebView2 持有的长连接相互等待导致进程退不掉，
+        // 统一由 Program.Main 在消息循环退出后释放窗体、再在后台线程有界等待释放服务。
         if (disposing)
         {
-            var services = _services;
-            _services = null;
-            if (services is not null)
+            foreach (var key in _pendingConfirms.Keys)
             {
-                services.Dispose();
-            }
-            else if (_servicesTask.IsCompletedSuccessfully)
-            {
-                // 界面初始化未走完就关窗时，服务可能已在后台构建完成，关闭也要释放探针线程与网关
-                _servicesTask.Result.Dispose();
-            }
-            else
-            {
-                _servicesTask.ContinueWith(
-                    t => { if (t.Status == TaskStatus.RanToCompletion) t.Result.Dispose(); },
-                    TaskScheduler.Default);
+                if (_pendingConfirms.TryRemove(key, out var tcs))
+                    tcs.TrySetResult(false);
             }
         }
         base.Dispose(disposing);
