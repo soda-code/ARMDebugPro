@@ -230,7 +230,8 @@ public sealed class ParameterStore
     public (bool Ok, string? ErrorCode, string? Message, Dictionary<string, object?> Applied) Patch(
         IDictionary<string, object?> updates,
         bool dryRun = false,
-        bool isLocalUi = false)
+        bool isLocalUi = false,
+        bool skipReadOnly = false)
     {
         lock (_gate)
         {
@@ -257,9 +258,22 @@ public sealed class ParameterStore
                 if (_schema.TryGetValue(key, out var meta))
                 {
                     if (meta.ReadOnly)
+                    {
+                        // 导入快照时跳过只读/派生参数（如 probe.deviceFamily），其余场景仍拒绝写入
+                        if (skipReadOnly) continue;
                         return (false, ErrorCodes.InvalidParamRange, $"Parameter '{key}' is read-only.", new());
+                    }
 
-                    var normalized = NormalizeValue(rawVal, meta);
+                    object? normalized;
+                    try
+                    {
+                        normalized = NormalizeValue(rawVal, meta);
+                    }
+                    catch (Exception)
+                    {
+                        return (false, ErrorCodes.InvalidParamRange,
+                            $"Value for '{key}' cannot be converted to type '{meta.Type}'.", new());
+                    }
                     if (!ValidateMeta(normalized, meta, out var errMsg))
                         return (false, ErrorCodes.InvalidParamRange, errMsg, new());
 

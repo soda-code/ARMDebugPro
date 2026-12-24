@@ -60,7 +60,7 @@ public sealed partial class KestrelGatewayHost
         {
             var dict = await JsonSerializer.DeserializeAsync<Dictionary<string, object?>>(ctx.Request.Body);
             if (dict is null) return Fail(400, ErrorCodes.InvalidParamRange, "Invalid JSON project payload.");
-            var (ok, err, msg, applied) = _params.Patch(dict, false, IsLocalUi(ctx));
+            var (ok, err, msg, applied) = _params.Patch(dict, false, IsLocalUi(ctx), skipReadOnly: true);
             return ok ? Ok(new { imported = applied.Count }) : Fail(400, err!, msg!);
         });
 
