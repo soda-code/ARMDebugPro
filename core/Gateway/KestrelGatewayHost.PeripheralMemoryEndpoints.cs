@@ -73,7 +73,8 @@ public sealed partial class KestrelGatewayHost
         // --- Memory (§10.3) ---
         app.MapGet("/api/v1/memory/read", (string address, int? length, string? encoding, int? coreIndex, bool? bypassXipGuard) =>
         {
-            ulong addr = Convert.ToUInt64(address.Replace("0x", "", StringComparison.OrdinalIgnoreCase), 16);
+            if (!TryParseAddress(address, out ulong addr))
+                return Fail(400, ErrorCodes.InvalidParamRange, "Invalid 'address'（0x 十六进制）。");
             int len = Math.Clamp(length ?? 256, 1, 16384); // 单次读取上限 16 KB
 
             // XIP 守卫只针对 OCTOSPI 内存映射执行区（0x9000_0000..0x9FFF_FFFF）：
@@ -169,10 +170,17 @@ public sealed partial class KestrelGatewayHost
             if (!IsLocalUi(ctx) && _params.SecurityMode != "FullAutomation")
                 return Fail(403, ErrorCodes.SecurityModeRestricted, "Memory write requires FullAutomation mode.");
             var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
-            string addrStr = body.GetProperty("address").GetString() ?? "0x20000000";
-            string hexData = body.GetProperty("data").GetString() ?? "";
-            ulong addr = Convert.ToUInt64(addrStr.Replace("0x", "", StringComparison.OrdinalIgnoreCase), 16);
-            var bytes = Convert.FromHexString(hexData);
+            if (body.ValueKind != JsonValueKind.Object
+                || !body.TryGetProperty("address", out var aEl)
+                || !body.TryGetProperty("data", out var dEl))
+                return Fail(400, ErrorCodes.InvalidParamRange, "Missing 'address' or 'data'.");
+            string addrStr = aEl.GetString() ?? "";
+            string hexData = dEl.GetString() ?? "";
+            if (!TryParseAddress(addrStr, out ulong addr))
+                return Fail(400, ErrorCodes.InvalidParamRange, "Invalid 'address'（0x 十六进制）。");
+            byte[] bytes;
+            try { bytes = Convert.FromHexString(hexData); }
+            catch (FormatException) { return Fail(400, ErrorCodes.InvalidParamRange, "Invalid 'data'（偶数长度十六进制字符串）。"); }
             var (ok, err) = _arbiter.Backend.WriteMemory(addr, bytes);
             return ok ? Ok(new { address = $"0x{addr:X8}", writtenBytes = bytes.Length }) : Fail(409, err!, "Memory write failed.");
         });

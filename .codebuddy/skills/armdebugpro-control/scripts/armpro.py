@@ -236,6 +236,12 @@ def cmd_check_popup(args, session):
 # --------------------------------------------------------------------------- #
 # 子命令
 # --------------------------------------------------------------------------- #
+def _auto_int(text):
+    """解析整数：支持 0x 十六进制与十进制（如 0x1000 / 4096）。"""
+    s = str(text).strip().replace("_", "")
+    return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+
+
 def build_parser():
     p = argparse.ArgumentParser(description="ARMDebugPro 本地网关控制/排查 CLI")
     p.add_argument("--session", help="session.json 路径")
@@ -279,7 +285,7 @@ def build_parser():
 
     sp = sub.add_parser("mem-read", help="GET /api/v1/memory/read")
     sp.add_argument("address")
-    sp.add_argument("--length", type=int, default=64)
+    sp.add_argument("--length", type=_auto_int, default=64, help="读取字节数，支持 0x 前缀（默认 64）")
     sp.add_argument("--core", type=int, default=0)
 
     sp = sub.add_parser("mem-write", help="POST /api/v1/memory/write")
@@ -288,8 +294,8 @@ def build_parser():
 
     sp = sub.add_parser("mem-search", help="GET /api/v1/memory/search（内存搜索）")
     sp.add_argument("address", help="起始地址，如 0x20000000")
-    sp.add_argument("pattern", help="搜索内容：十六进制（可带 0x 前缀，允许空格/短横线）或文本")
-    sp.add_argument("--length", type=int, default=1024, help="搜索字节数 [1,16384]（默认 1024）")
+    sp.add_argument("pattern", help="搜索内容：十六进制以 0x 开头（如 0xDEADBEEF，允许空格/短横线）或加 --encoding hex；否则按文本")
+    sp.add_argument("--length", type=_auto_int, default=1024, help="搜索字节数 [1,16384]，支持 0x 前缀（默认 1024）")
     sp.add_argument("--encoding", default="auto", choices=("auto", "hex", "text"),
                     help="auto=按 pattern 是否以 0x 开头自动判断")
     sp.add_argument("--bypass-xip", action="store_true", help="跳过 XIP 守卫（0x90000000..0x9FFFFFFF）")
