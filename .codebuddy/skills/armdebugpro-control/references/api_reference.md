@@ -80,9 +80,9 @@
 |---|---|---|
 | GET | `/system/status` | 返回 `version`、`probes`、`state`、`connected`、`dllVersion`、`dllPath`、`device`(默认 STM32H7R7L8)、`deviceFamily`(默认 stm32h7)、`cores`、`swdLoadPct`、`watchHz`、`rttHz`、`rawVariableCount`、`coalescedBatchCount`、`savedReads`、`flashProgressPct` 等 |
 | GET | `/params?prefix=&keys=` | 查询参数；`keys` 逗号分隔。可用 `/params/schema` 取模式 |
-| PATCH | `/params` | 正文 `{ "updates": { "<key>": <value> }, "dryRun": bool }`；返回 `{applied,dryRun}` |
+| PATCH | `/params` | 正文 `{ "updates": { "<key>": <value> }, "dryRun": bool }`；返回 `{applied,dryRun}`（`applied` 为实际写入的键值对）。非法/越界/类型无法转换/只读键 → `400 INVALID_PARAM_RANGE`；`dryRun=true` 只校验不落盘 |
 | POST | `/params/reset` | 重置（可带 `{prefix}`） |
-| GET | `/params/export` / POST `/params/import` | 导出/导入全量参数 |
+| GET | `/params/export` / POST `/params/import` | 导出/导入全量参数。`import` **自动跳过只读/派生键**（如 `probe.deviceFamily`、`symbols.svdSourceMode`），返回 `{imported}` 为实际写入计数（通常比快照键数少）；键类型/取值非法 → `400 INVALID_PARAM_RANGE` |
 | GET | `/probe/dll/candidates` | 返回候选 SEGGER DLL 目录与已加载 `loadedPath`/`loadedVersion` |
 
 ### 6.2 探针连接与内核控制
@@ -112,8 +112,8 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/memory/read?address=&length=&coreIndex=` | 读内存，`length` 字节 |
-| POST | `/memory/write` | `{ "address": hex, "data": "<hex 字符串>" }` |
+| GET | `/memory/read?address=&length=&coreIndex=` | 读内存，`length` 字节（夹取 `[1,16384]`，默认 256）；`address` 非法 → `400 INVALID_PARAM_RANGE`；命中 XIP 守卫未 bypass → `409 XIP_NOT_MAPPED` |
+| POST | `/memory/write` | `{ "address": hex, "data": "<hex 字符串>" }`；缺字段 / `address` 非法 / `data` 非偶数长度十六进制 → `400 INVALID_PARAM_RANGE` |
 | GET | `/memory/search?startAddress=&length=&pattern=&encoding=&bypassXipGuard=` | 内存搜索：`length` 夹取 `[1,16384]`（默认 1024）；`encoding=hex` 或 `pattern` 以 `0x` 开头时按十六进制解析（`0x` 前缀不计入长度，允许空格/短横线分隔；奇数长度报 `400`），否则按 UTF-8 文本搜索；命中 XIP `0x90000000..0x9FFFFFFF` 且 `mem.xipGuardEnabled` 时返回 `409 XIP_NOT_MAPPED`，可用 `bypassXipGuard=true` 跳过。返回 `{ startAddress, length, pattern, encoding: "hex"\|"text", matchCount, matches[] }`（最多 1024 个命中） |
 
 ### 6.5 诊断

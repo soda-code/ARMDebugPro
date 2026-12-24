@@ -320,7 +320,10 @@ def build_parser():
     sp.add_argument("--keys", default=None)
 
     sub.add_parser("params-schema", help="GET /api/v1/params/schema（全部可设参数与约束）")
-    sub.add_parser("params-export", help="GET /api/v1/params/export（导出全量参数）")
+    sp = sub.add_parser("params-export", help="GET /api/v1/params/export（导出全量参数）")
+    sp.add_argument("--out", default=None, help="写入 UTF-8 JSON 文件（避免 PowerShell 重定向产生 UTF-16）")
+    sp = sub.add_parser("params-import", help="POST /api/v1/params/import（从 UTF-8 JSON 快照导入，自动跳过只读键）")
+    sp.add_argument("file", help="快照 JSON 文件路径（UTF-8）")
     sp = sub.add_parser("params-reset", help="POST /api/v1/params/reset（可只重置某个前缀）")
     sp.add_argument("--prefix", default=None)
 
@@ -550,7 +553,30 @@ def main():
         emit(cli.call("GET", "/api/v1/params/schema"), args.json)
 
     elif cmd == "params-export":
-        emit(cli.call("GET", "/api/v1/params/export"), args.json)
+        env = cli.call("GET", "/api/v1/params/export")
+        if args.out and env.get("ok"):
+            data = env.get("data") or {}
+            try:
+                with open(args.out, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            except OSError as e:
+                print("写入快照文件失败：%s（%s）" % (args.out, e), file=sys.stderr)
+                sys.exit(2)
+            print("已导出参数快照到 %s（UTF-8，%d 项）" % (args.out, len(data)))
+        else:
+            emit(env, args.json)
+
+    elif cmd == "params-import":
+        try:
+            with open(args.file, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except FileNotFoundError:
+            print("快照文件不存在：%s" % args.file, file=sys.stderr)
+            sys.exit(2)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            print("快照文件不是有效 UTF-8 JSON：%s（%s）" % (args.file, e), file=sys.stderr)
+            sys.exit(2)
+        emit(cli.call("POST", "/api/v1/params/import", payload), args.json)
 
     elif cmd == "params-reset":
         body = {}

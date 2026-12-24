@@ -104,16 +104,16 @@ python scripts/armpro.py params-schema
 python scripts/armpro.py params --prefix mem.
 python scripts/armpro.py set-param mem.xipGuardEnabled false --dry-run
 python scripts/armpro.py set-param mem.xipGuardEnabled false
-# 快照导出；复现现场时用逃生口导入
-python scripts/armpro.py params-export > params.json
-python scripts/armpro.py post /api/v1/params/import '<上方导出的 JSON>'
+# 快照导出/导入（Windows 下用 --out 直接写 UTF-8，避免 PowerShell `>` 重定向生成 UTF-16）
+python scripts/armpro.py params-export --out params.json
+python scripts/armpro.py params-import params.json
 ```
 
 数据读取：
 
 ```bash
 # 内存搜索：十六进制（0x 前缀不计入长度，允许空格/短横线）或文本
-python scripts/armpro.py mem-search 0x20000000 0x0000 --length 4096
+python scripts/armpro.py mem-search 0x20000000 0x0000 --length 0x1000
 python scripts/armpro.py mem-search 0x08000000 "SysTick"
 # RTT 日志：级别/正则/增量过滤
 python scripts/armpro.py rtt-logs --levels ERROR --regex "hard ?fault" --limit 50 --raw
@@ -122,6 +122,8 @@ python scripts/armpro.py rtt-logs --since-seq 1200 --limit 200 --raw
 python scripts/armpro.py diag-report
 ```
 
+- `set-param` / `params-import`：非法/越界/类型无法转换/只读键 → `400 INVALID_PARAM_RANGE`；`params-import` 会**自动跳过只读/派生键**（如 `probe.deviceFamily`），返回的 `imported` 为实际写入计数，通常比快照键数少。
+- `mem-read` / `mem-write`：`address` 非法、或 `data` 非偶数长度十六进制 → `400 INVALID_PARAM_RANGE`；`mem-read`/`mem-search` 的 `--length` 支持 `0x` 前缀（如 `--length 0x1000`）。
 - `mem-search`：奇数长度的十六进制串返回 `400 INVALID_PARAM_RANGE`；命中 XIP `0x90000000..0x9FFFFFFF` 返回 `409 XIP_NOT_MAPPED`，加 `--bypass-xip` 跳过；最多返回 1024 个命中地址。
 - `rtt-logs`：`--limit` 夹取 `[1,5000]`，取最新 N 条；`--regex` 大小写不敏感，非法正则被忽略；`--since-seq` 用于增量拉取。
 - `diag-report`：探针断开时 `health=Unknown`（`reason=TARGET_DISCONNECTED`），否则为 `Healthy`/`Fault`。
@@ -139,7 +141,7 @@ python scripts/armpro.py diag-report
 | `core-reg-write` | 写内核寄存器（需已暂停） | `index` `value` |
 | `reg-read` / `reg-write` | 按地址读写寄存器 | `--width`(1/2/4) `--mask` `--no-verify` |
 | `reg-batch` | 批量按地址读 | 多个 address |
-| `mem-read` / `mem-write` | 读写内存 | `--length` / 十六进制数据 |
+| `mem-read` / `mem-write` | 读写内存 | `--length`（支持 `0x`）/ 十六进制数据 |
 | `mem-search` | 内存搜索（十六进制或文本） | `--length` `--encoding` `--bypass-xip` |
 | `diag` | 触发诊断（读 SCB CFSR/HFSR/MMFAR/BFAR） | — |
 | `diag-report` | 实时健康度（读 CFSR/HFSR） | — |
@@ -147,7 +149,7 @@ python scripts/armpro.py diag-report
 | `logs` | 最近审计日志 | `--n` |
 | `rtt-logs` | 带过滤的 RTT 日志 | `--channel` `--levels` `--regex` `--since-seq` `--limit` `--raw` |
 | `params` / `set-param` | 读/改参数 | `--prefix` `--keys` / `--dry-run` |
-| `params-schema` / `params-export` / `params-reset` | 参数模式、导出、重置 | `--prefix`（reset） |
+| `params-schema` / `params-export` / `params-import` / `params-reset` | 参数模式、导出、导入（跳过只读键）、重置 | `--out`（export，写 UTF-8）/ `file`（import）/ `--prefix`（reset） |
 | `check-popup` | 检测 J-Link/SEGGER 原生窗口 | `--seconds` `--interval` `--pid` |
 | `confirm` | 界面弹模态框等待人工操作确认（按键/刷卡/触摸屏/重启等），弹框前后读取现场变量做校验，超时自动放行 | `--kind` `--title` `--message` `--confirm-text` `--cancel-text` `--hold` `--var` `--no-watch` |
 | `get` / `post` | 任意端点逃生口 | path + JSON |
