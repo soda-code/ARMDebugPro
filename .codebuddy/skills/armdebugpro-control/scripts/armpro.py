@@ -360,8 +360,9 @@ def cmd_preflight(cli, args):
         if r.get("ok"):
             rd = r.get("data") or {}
             val = rd.get("value")
-            dev_id = ((val >> 12) & 0xFFFF) if isinstance(val, int) else None
-            print("          DBGMCU_IDCODE=%s  DEV_ID=0x%04X" % (rd.get("hex", "?"), dev_id or 0))
+            # DBGMCU_IDCODE 的 DEV_ID 位于低 12 位（0x10036485 -> 0x485）
+            dev_id = (val & 0xFFF) if isinstance(val, int) else None
+            print("          DBGMCU_IDCODE=%s  DEV_ID=0x%03X" % (rd.get("hex", "?"), dev_id or 0))
             if val in (0, 0xFFFFFFFF):
                 problems.append("DBGMCU_IDCODE 读到无效值 %s（探针可能未真正连到目标）" % rd.get("hex", "?"))
         else:
@@ -565,15 +566,24 @@ def main():
             session = _wait_for_session(args.session, timeout=args.timeout)
             gateway_ok = bool(session and _gateway_ok(session.get("endpoint")))
     if not gateway_ok:
-        print("ERROR: 调用本 skill 前必须先打开 ARMDebugPro 软件——当前未检测到可用的网关"
-              "（%s）。\n"
-              "  请先启动桌面程序（或 `python armpro.py open-app` 自动启动），"
-              "再运行 `python armpro.py wait-ready` 确认就绪；\n"
+        if not session:
+            reason = "无 session.json，软件可能未启动"
+            hint = ("  请先启动桌面程序（或 `python armpro.py open-app` 自动启动），"
+                    "再运行 `python armpro.py wait-ready` 确认就绪。")
+        elif pid_alive(session.get("pid")) is False:
+            reason = "session.json 存在但进程已退出（pid=%s）" % session.get("pid")
+            hint = "  请重新启动 ARMDebugPro（或 `python armpro.py open-app` 自动启动）。"
+        else:
+            # 进程在、端口在，但 /system/status 无响应：这是后端卡死（常见于 J-Link 调用死锁），
+            # 不是“软件未打开”。必须区分，否则会把真实故障误判成没启动软件而反复重启。
+            reason = ("进程 pid=%s 存活，但 /api/v1/system/status 无响应——后端可能已卡死"
+                      "（典型为 J-Link 调用死锁），不是“软件未打开”" % session.get("pid"))
+            hint = ("  先用 `python armpro.py check-popup` 排除原生弹窗；"
+                    "若仍无响应，重启 ARMDebugPro（必要时拔插 J-Link 探针）。")
+        print("ERROR: 当前网关不可用：%s\n%s\n"
               "  若使用非默认路径，用 `--app` 指定 ARMDebugPro.exe，"
               "或用 `--auto-launch` 让本命令自动拉起软件。"
-              % ("无 session.json，软件可能未启动" if not session
-                 else "session.json 存在但网关未响应或进程已退出（pid=%s）" % session.get("pid")),
-              file=sys.stderr)
+              % (reason, hint), file=sys.stderr)
         sys.exit(3)
 
     alive = pid_alive(session.get("pid"))

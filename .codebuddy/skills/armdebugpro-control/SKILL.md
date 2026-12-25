@@ -44,6 +44,31 @@ python scripts/armpro.py --auto-launch preflight --expect-device STM32H7R7L8Hx -
 
 > 退出码 `3` 且提示「调用本 skill 前必须先打开 ARMDebugPro 软件」= 软件没开或网关不可用，应先打开软件再重试，**不得**据此判定被测程序有缺陷或测试通过。
 
+## 运行顺序（强制）：第一步采集参数，第二步确保连接
+
+软件就绪后，严格按下面两步执行；任一步未完成，不得进入排障/测试：
+
+### 第一步：采集芯片型号、下载算法与打印方式
+先确认并向用户报告这三项（缺一不可，最终写入「测试前自测报告」的「环境与版本基线」）：
+
+1. **芯片型号**：`status.device` / `status.deviceFamily`；用户未指定时先问清，最终以 `preflight --expect-device` 比对 + `DBGMCU_IDCODE` 交叉核验为准。
+2. **下载算法**：本次烧录/擦除使用的 Flash 算法（J-Link 按 `device` 自动选择；自定义算法须记录算法名与地址范围）。
+3. **打印方式**：RTT / 串口(UART) / RS485 / 网络(TCP/UDP) / 其他；记录通道号、波特率、端口、帧格式等实际参数。RTT 可用 `rtt-logs` 直读（配置见 `rtt.*`）；UART / RS485 / 网络打印不在参数库内，须由用户提供外部采集方式（工具不直读）。
+
+采集依据（**不要凭猜测填写**）：`status`（version / probes / device / deviceFamily / state）、`params-schema` / `params --prefix <前缀>`（查 `probe.*` / `flash.*` / `rtt.*`；当前参数库前缀为 `probe/flash/mem/rtt/symbols/svd/watch/diag/gateway/logs/bus/recorder/ui`，无 `serial.*`）。
+
+```bash
+python scripts/armpro.py status
+python scripts/armpro.py params-schema
+```
+
+### 第二步：确保芯片能连接
+1. `connect`（必要时 `--reset`）→ 必须 `connected=true` 且 `state` 为 `ConnectedHalted` / `ConnectedRunning`。
+2. `preflight --expect-device <型号> --verify-idcode` → 必须输出 `PRECHECK OK`，且 `DBGMCU_IDCODE` 有效（非 `0x00000000` / `0xFFFFFFFF`）。
+3. 连不上（exit 3 / `TARGET_DISCONNECTED` / 握手 `code -1`）→ 先 `check-popup`、`status`、`logs --n 40` 定位；**未连接不得继续排障/测试，更不得判通过**。
+
+> 两步都通过后，才进入下方「前置门禁」细节校验与「测试前置自测报告」。
+
 ## 前置门禁（强制，任何测试/排障/操作前必做）
 
 **在运行任何测试、排障或写操作之前，必须已完成上一步（软件已打开），并确定单片机型号、确保已连上真实目标；连不上就不许继续，更不许判“通过”。** 该门禁由 `preflight` 子命令强制执行，未通过时退出码非 0，调用方应视同“未连接、不通过”立即中止：
@@ -75,7 +100,10 @@ python scripts/armpro.py open-app
 python scripts/armpro.py wait-ready
 python scripts/armpro.py doctor
 
-# 连接探针 → 前置门禁（型号+连接）→ 暂停内核 → 读内核寄存器 → 恢复运行
+# 第一步：采集芯片型号 / 下载算法 / 打印方式（写入自测报告基线）
+python scripts/armpro.py status
+python scripts/armpro.py params-schema          # 按需查 probe./flash./rtt. 相关键
+# 第二步：连接探针 → 前置门禁（型号+连接交叉核验）→ 暂停内核 → 读内核寄存器 → 恢复运行
 python scripts/armpro.py connect
 python scripts/armpro.py preflight --expect-device STM32H7R7L8Hx --verify-idcode || exit 3
 python scripts/armpro.py halt
@@ -98,9 +126,25 @@ python scripts/armpro.py run
 7. **读写验证**：`reg-read` / `mem-read` 核对地址与宽度；怀疑数据被写坏时用 `mem-search` 定位命中位置；`mem-write` 无内建校验，写后必须读回比对，`reg-write` 可用 `verify` 语义校验。
 8. **需要物理采样/人工激励时用弹框**：故障复现或验证依赖人工物理动作（按键、刷卡、拔插线缆、断电重启、给外部信号激励、用万用表/示波器读点等）时，用 `confirm` 弹框让人在正确时机操作；弹框前后自动读取相关变量并返回逐项 `before -> after` 与 `allMatched`，寄存器/内存可在 `confirm` 前后各读一次比对差值，一并作为判定依据（见下节「人工操作确认与物理采样」）。
 
+## 测试前置：先出自测报告并等待用户确认（强制）
+
+**在跑任何测试用例之前，必须先输出一份「测试前自测报告」，并显式等待用户确认；未获用户确认不得开始测试。** 报告是给用户做决策用的，缺任一必填项即视为前置未完成。模板见 `references/self_test_report_template.md`。
+
+报告必须包含：
+
+1. **测试目标与范围**：验证什么，以及明确「不测什么」。
+2. **环境与版本基线**：`status` 的 version / 探针型号与 SN / DLL 版本与路径 / device / deviceFamily / state / securityMode，以及第一步采集的**下载算法**（自动/自定义算法名）与**打印方式**（RTT / UART / RS485 / 网络及通道、波特率、端口）。
+3. **门禁结论**：`preflight --expect-device <型号> --verify-idcode` 的原始输出（须含 `PRECHECK OK` 与 `DBGMCU_IDCODE`）；未通过则报告写明「阻塞」，不得进入测试。
+4. **现场基线快照（before）**：`diag-report`、`core-regs`（PC/SP/LR/xPSR）、关键 `mem-read`、`watch/snapshot`、`check-popup`——作为操作后复读比对的基准。
+5. **用例清单与判定标准**：逐条写「操作 → 预期可观测变化 → 断言读法 → 失败信号」。
+6. **风险与影响**：哪些用例会写内存/写寄存器/烧录/擦除/复位，覆盖谁的数据、是否先备份、失败如何回滚。
+7. **确认请求**：以一句话明确请用户确认，例如「以上为测试前自测报告，确认后我再开始执行用例。」
+
+> 若基线快照本身已异常（`core-regs` 返回字符串/填充值、SP 不在 RAM 区间、`diag-report=Fault`），必须写入「已知异常」并先征求用户意见：是修环境，还是把该异常本身作为被测对象。**不得带病开测，更不得把异常算作通过。**
+
 ## 测试工作流（自动化回归）
 
-**先过门禁**：任何测试开始前必须先 `python scripts/armpro.py preflight --expect-device <型号> --verify-idcode` 通过（确认已连真实目标且型号正确），否则立即中止、不得判通过。
+**先过门禁**：任何测试开始前必须先 `python scripts/armpro.py preflight --expect-device <型号> --verify-idcode` 通过（确认已连真实目标且型号正确），否则立即中止、不得判通过。**门禁通过后先出「测试前自测报告」并等待用户确认（见上节），确认前不得执行任何用例。**
 
 **判定原则**：一次测试成功 = 实际操作确实执行 **且** 目标产生可观测的**预期变化**（寄存器 / 内存 / 变量，任选或组合）**且** 无异常信号（原生弹窗 / 故障 / 错误日志）。统一按「读基线 → 执行操作 → 复读比对」判定，退出码与期望值共同作为断言，不能只看接口是否返回 `ok`：
 
@@ -156,6 +200,21 @@ python scripts/armpro.py diag-report
 - 期望 `ok=false` 的负向用例：用 `--json` 读取完整信封判定 `error.code`；**`--json` 是全局参数，须写在子命令之前**（如 `--json get /api/v1/watch/snapshot`，写成 `... snapshot --json` 会报 `unrecognized arguments`）。
 - Windows 下弹窗检测依赖 `EnumWindows`，仅在 Windows 生效；其他平台返回未检出。
 - 人工介入步骤（按键/刷卡/触摸屏/重启）用 `confirm --var NAME[=期望]` 一次完成“弹框→操作→前后变量比对”，见下节。
+
+## 测试结束：输出自测报告（软件分析角度）
+
+**全部用例跑完（或中止）后，必须输出一份自测报告；结论只能基于「读基线 → 操作 → 复读比对」的实际证据。** 报告面向软件分析，回答「哪些能力真的可用、坏在哪、怎么修」。模板见 `references/self_test_report_template.md`。
+
+报告必须包含：
+
+1. **总结论**：通过 / 部分通过 / 不通过 / 阻塞（含通过率），一句话点明最严重问题。
+2. **用例执行明细**：每条一行，列 `用例 | 操作 | 基线 before | 复读 after | 判定 | 证据`；判定只用「通过/失败/跳过/阻塞」，证据给具体值或错误码。
+3. **缺陷清单（按严重度排序）**：每条写 `现象`、`复现步骤`、`证据（寄存器/内存/变量/日志/错误码）`、`影响面`、`初步定位（文件/函数/端点）`、`建议修法`。
+4. **与文档/约定的一致性核对**：文档承诺 vs 实测，逐条判定「一致 / 文档缺陷 / 实现缺陷」。
+5. **未覆盖与受限项**：因环境/权限/风险未执行的用例，写明原因，**不得默认算通过**。
+6. **后续建议**：按优先级排序的修复与补测清单。
+
+> 判定口径复用本 skill「判定原则」与「三个必看维度」：接口 `ok=true` 但目标无预期变化、读到填充值（`0xA5A5A5A5`/`0xAAAAAAAA`）、寄存器落在非法区间，一律不得判通过。
 
 ## 人工操作确认与物理采样（人工介入检查点）
 
@@ -272,3 +331,4 @@ python scripts/armpro.py --json get /api/v1/watch/timing
 - `scripts/armpro.py` — 唯一交付脚本，纯标准库 CLI，覆盖上表全部子命令。可直接运行，也可读入按需修改。
 - `scripts/armpro.exe` — 由 `armpro.py` 经 PyInstaller 打包的单文件独立可执行版（**目标机无需安装 Python**）；用法与 `python scripts/armpro.py` 完全一致，把命令里的 `python scripts/armpro.py` 换成 `scripts\armpro.exe` 即可（如 `scripts\armpro.exe wait-ready`）。
 - `references/api_reference.md` — 网关端点、请求字段、响应信封、错误码、端口与会话发现、探针状态枚举的完整参考。排查到端点级问题时查阅。
+- `references/self_test_report_template.md` — 测试前/测试后自测报告模板（测试前须填完并等待用户确认；测试后按软件分析角度输出）。

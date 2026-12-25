@@ -5,11 +5,18 @@ namespace ArmDebugPro.Core.Services;
 /// J-Link DLL（实测 V9.70）执行 `device = STM32H7R7L8` 这类具体型号选择时会加载庞大器件库，
 /// 进程私有内存增加约 130~155 MB；普通调试/寄存器/内存/RTT 只需要通用 Cortex 内核即可工作，
 /// 通用内核仅增加约 25 MB。仅在烧录/擦除需要芯片 Flash 算法时再切换回具体器件的精确型号。
+/// <para>
+/// <b>例外（禁止加入本表）</b>：STM32H7R7 / STM32H7Sx 等"BootFlash + XIP"器件在通用
+/// <c>Cortex-M7</c> 连接下，J-Link V9.70 的 <c>JLINKARM_ReadReg</c> 不返回寄存器值，而是返回
+/// DLL 内部未初始化缓冲（实测拼出 <c>updatecheck-jlink.segger.com</c>、
+/// <c>usb#vid_…</c> 等字符串，或 <c>0x00012B24</c> 之类的偏移表）。
+/// 必须用精确型号连接，寄存器读才是真实值（实测 SP=0x240430F8、PC=0x9005ABF8）。
+/// 这些型号不得加入本表。
+/// </para>
 /// </summary>
 public static class JLinkLowMemoryDeviceMap
 {
     private const string Table = """
-        STM32H7R7L8=Cortex-M7
         STM32H743VI=Cortex-M7
         STM32H745XI=Cortex-M7
         STM32H750VB=Cortex-M7

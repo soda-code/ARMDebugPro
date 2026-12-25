@@ -67,6 +67,36 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     private bool _exactModeSwitchedFromGeneric;
     private int _exactDeviceRefs;
 
+    // J-Link DLL 一旦出现“连接超时后仍留在 DLL 内部”的悬挂调用，其全局互斥会被永久占用，
+    // 之后任何探针调用都会无限阻塞。此时只能标记污染、拒绝再用 DLL，并提示重启进程。
+    private bool _dllPoisoned;
+
+    // 是否已成功调用 JLINKARM_Open()。未 Open 时调用 JLINKARM_Close()/JLINKARM_ExecCommand()
+    // 属于非法时序：实测会导致 DLL 内部互斥永久占用（Connect 卡死不返回，持锁后整站卡死）。
+    private bool _opened;
+
+    // --- 可选诊断追踪：默认关闭，只有设置环境变量 ARMDEBUG_BACKEND_TRACE=1 才写盘 ---
+    // 用于定位「DLL 调用永久阻塞」类问题：卡死时最后一行没有对应的返回，即为阻塞点。
+    private static readonly bool TraceOn =
+        Environment.GetEnvironmentVariable("ARMDEBUG_BACKEND_TRACE") == "1";
+
+    private static readonly string TracePath =
+        Path.Combine(Path.GetTempPath(), "armdebugpro_backend_trace.log");
+
+    private static void T(string m)
+    {
+        if (!TraceOn) return;
+        try
+        {
+            File.AppendAllText(TracePath,
+                $"{DateTime.Now:HH:mm:ss.fff} T{Environment.CurrentManagedThreadId:D3} {m}{Environment.NewLine}");
+        }
+        catch
+        {
+            // 追踪本身不得影响功能
+        }
+    }
+
     private OpenFn? _open;
     private CloseFn? _close;
     private GetSnFn? _getSn;
@@ -221,17 +251,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                 _eraseChip = Bind<EraseChipFn>(handle, "JLINK_EraseChip");
                 _setErrorOutHandler = Bind<SetOutHandlerFn>(handle, "JLINKARM_SetErrorOutHandler");
                 _setWarnOutHandler = Bind<SetOutHandlerFn>(handle, "JLINKARM_SetWarnOutHandler");
-                // 将 J-Link 错误/警告重定向到空回调，避免 DLL 弹出原生模态框阻塞界面
-                try
-                {
-                    var noopPtr = Marshal.GetFunctionPointerForDelegate(NoopOutHandler);
-                    _setErrorOutHandler?.Invoke(noopPtr);
-                    _setWarnOutHandler?.Invoke(noopPtr);
-                }
-                catch
-                {
-                    // 旧版 DLL 可能缺少回调设置接口，忽略
-                }
+                InstallOutputHandlers();
+                if (TraceOn) { try { File.WriteAllText(TracePath, ""); } catch { /* ignore */ } }
                 return (true, $"✓ 已加载 {Path.GetFileName(path)}");
             }
             catch
@@ -250,32 +271,41 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     {
         if (_handle == nint.Zero) return Array.Empty<ProbeInfo>();
 
-        int deviceCount = 1;
-        try
+        // 这两条也是 DLL 调用，必须与 Connect/Open/Close 串行化。
+        // 前端高频轮询 /system/status（含 probes 数组）与烧录/连接并发时，
+        // 未加锁的 GetSN 会与在途 Connect 争用 DLL 内部状态，实测直接导致
+        // JLINKARM_Connect 返回 -1（Python 单线程基准始终成功）。
+        lock (_sync)
         {
-            if (_numDevices is not null) deviceCount = _numDevices();
-        }
-        catch
-        {
-            // 部分 DLL 在无 USB 环境下列举会失败，按 0 计
-            deviceCount = 0;
-        }
-        if (deviceCount <= 0) return Array.Empty<ProbeInfo>();
+            if (_dllPoisoned) return new[] { new ProbeInfo("--", "J-Link", LoadedDllVersion) };
 
-        string sn = "--";
-        try
-        {
-            if (_getSn is not null)
+            int deviceCount = 1;
+            try
             {
-                uint raw = _getSn();
-                if (raw != 0 && raw != 0xFFFFFFFF) sn = raw.ToString();
+                if (_numDevices is not null) deviceCount = _numDevices();
             }
+            catch
+            {
+                // 部分 DLL 在无 USB 环境下列举会失败，按 0 计
+                deviceCount = 0;
+            }
+            if (deviceCount <= 0) return Array.Empty<ProbeInfo>();
+
+            string sn = "--";
+            try
+            {
+                if (_getSn is not null)
+                {
+                    uint raw = _getSn();
+                    if (raw != 0 && raw != 0xFFFFFFFF) sn = raw.ToString();
+                }
+            }
+            catch
+            {
+                // 探针未插入时部分 DLL 版本会抛错，按未连接处理
+            }
+            return new[] { new ProbeInfo(sn, "J-Link", LoadedDllVersion) };
         }
-        catch
-        {
-            // 探针未插入时部分 DLL 版本会抛错，按未连接处理
-        }
-        return new[] { new ProbeInfo(sn, "J-Link", LoadedDllVersion) };
     }
 
     public (bool Ok, string Message) ValidateDllDirectory(string dllDir)
@@ -294,8 +324,13 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         var (loaded, loadMsg) = TryLoadDll(_params.Get("probe.dllDir", ""));
         if (!loaded) return (false, loadMsg);
 
+        T("conn>enter");
         lock (_sync)
         {
+            T("conn>lock");
+            if (_dllPoisoned)
+                return (false, "PROBE_DLL_POISONED: 上次连接超时使 J-Link DLL 状态失效，请重启 ARMDebugPro 后再连接");
+
             try
             {
                 SafeClose();
@@ -306,6 +341,7 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                     int devices;
                     try { devices = _numDevices(); }
                     catch { devices = 0; }
+                    T($"conn>numDevices={devices}");
                     if (devices <= 0)
                     {
                         _state = ProbeLifecycleState.Disconnected;
@@ -317,6 +353,7 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                 _lastIface = iface;
                 _lastSpeedKhz = speedKhz;
                 _lowMemoryDevice = JLinkLowMemoryDeviceMap.TryGetGenericCoreDevice(_requestedDevice) ?? "";
+                T($"conn>request dev={_requestedDevice} generic={_lowMemoryDevice} iface={iface} speed={speedKhz}");
 
                 // 优先用通用 Cortex 内核连接，避免具体型号触发 J-Link 加载上百 MB 器件库；
                 // 通用内核连接失败时自动回退到精确型号，兼容需要特殊连接时序的芯片。
@@ -368,14 +405,49 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         try { Exec("SuppressControlPanel"); } catch { /* ignore */ }
     }
 
+    /// <summary>
+    /// 把 J-Link 的错误/警告输出重定向到空回调，阻止 DLL 弹原生 MessageBox。
+    /// <para>
+    /// 必须在**每次</b> <c>JLINKARM_Open()</c> 之后重新调用：Open/Close 会把输出回调复位成默认实现，
+    /// 而默认实现遇到 <c>CPU_REG_Set(): Register 0 is already marked as valid.</c> 这类告警
+    /// 会直接弹模态框，阻塞 UI 线程与网关请求线程（表现为界面弹框 + 所有探针端点超时）。
+    /// </para>
+    /// </summary>
+    private void InstallOutputHandlers()
+    {
+        try
+        {
+            var noopPtr = Marshal.GetFunctionPointerForDelegate(NoopOutHandler);
+            _setErrorOutHandler?.Invoke(noopPtr);
+            _setWarnOutHandler?.Invoke(noopPtr);
+        }
+        catch
+        {
+            // 旧版 DLL 可能缺少回调设置接口，忽略
+        }
+    }
+
     private (bool Ok, string Message) OpenConnectAttemptLocked(string selectedDevice, string iface, int speedKhz, bool resetUnderConnect)
     {
         _state = ProbeLifecycleState.Connecting;
-        // 关键：SuppressGUI 必须在 Open 之前执行，否则连接失败时 J-Link 会弹原生模态框
-        ApplyGuiSuppressionLocked();
-        _open!.Invoke();
 
+        // 顺序很关键：必须先 JLINKARM_Open()，之后才能 ExecCommand / 安装输出回调。
+        // 在未 Open 时调用 JLINKARM_ExecCommand（SuppressGUI 等）会破坏 DLL 内部互斥，
+        // 导致后续 Open/Connect 永久阻塞——实测追踪最后一条正是 conn>lock 之后再无返回。
+        T("open>dll:Open");
+        _open!.Invoke();
+        T("open<dll:Open");
+        _opened = true;
+
+        // Open 会把 SuppressGUI 配置与错误/警告输出回调一并复位成默认实现，所以必须在 Open 之后
+        // 立刻重新设置。否则 CPU_REG_Set() 之类的告警会弹原生模态框，把 UI 与请求线程一起阻塞
+        //（实测弹窗：CPU_REG_Set(): Register 0 is already marked as valid.）。
+        InstallOutputHandlers();
+        ApplyGuiSuppressionLocked();
+
+        T($"open>exec device={selectedDevice}");
         var err = Exec($"device = {selectedDevice}");
+        T($"open<exec err={err ?? "OK"}");
         if (err is not null)
         {
             SafeClose();
@@ -385,21 +457,39 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         if (_tifSelect is not null)
         {
             int tif = iface.Equals("JTAG", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+            T($"open>tif {tif}");
             _tifSelect(tif);
+            T("open<tif");
         }
 
-        _setSpeed?.Invoke((uint)Math.Clamp(speedKhz, 100, 50000));
+        if (_setSpeed is not null)
+        {
+            T($"open>speed {speedKhz}");
+            _setSpeed((uint)Math.Clamp(speedKhz, 100, 50000));
+            T("open<speed");
+        }
+        else
+        {
+            T("open:SetSpeed 未导出");
+        }
 
         // 目标未上电时 DLL 内部可能长时间重试，这里加超时保护，避免界面与网关请求一起卡死
         int timeoutMs = Math.Clamp(_params.Get("probe.connectTimeoutMs", 8000), 1000, 60000);
+        T("open>dll:Connect");
         var connectTask = Task.Run(() => _connect!.Invoke());
         if (!connectTask.Wait(timeoutMs))
         {
-            SafeClose();
-            return (false, $"J-Link 连接超时（{timeoutMs} ms）：目标未响应，请检查供电与 SWDIO/SWCLK/GND 接线");
+            // 严重：JLINKARM_Connect 仍在后台线程里执行。此时若调用 SafeClose()（JLINKARM_Close），
+            // 会与在途 Connect 并发争用 DLL 内部互斥，直接死锁——之后所有探针调用永久阻塞，
+            // 表现为整个后端卡死（status/mem-read/reg-read 全部超时，但 /params 仍正常）。
+            // 因此这里不调用任何 DLL 函数，只标记污染并要求重启进程。
+            _dllPoisoned = true;
+            _state = ProbeLifecycleState.Disconnected;
+            return (false, $"J-Link 连接超时（{timeoutMs} ms）：目标未响应，请检查供电与 SWDIO/SWCLK/GND 接线；DLL 状态已失效，需重启 ARMDebugPro");
         }
 
         int rc = connectTask.Result;
+        T($"open<dll:Connect rc={rc}");
         if (rc < 0)
         {
             SafeClose();
@@ -527,16 +617,33 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     {
         lock (_sync)
         {
+            T("disc>lock");
+            if (_dllPoisoned)
+            {
+                // DLL 已污染：禁止再调用 JLINKARM_Close（会与悬挂调用争用互斥），只重置托管状态。
+                _state = ProbeLifecycleState.Disconnected;
+                _watchHz = 0;
+                _connectedDevice = "";
+                _usingExactDevice = false;
+                _exactModeSwitchedFromGeneric = false;
+                _exactDeviceRefs = 0;
+                return;
+            }
             SafeClose();
         }
     }
 
     private void SafeClose()
     {
-        if (_handle != nint.Zero)
+        // 只有真正 Open 过才允许 Close：对未打开的 DLL 调用 JLINKARM_Close 会破坏其内部状态，
+        // 随后 JLINKARM_Open 可能永久阻塞（Connect 卡死）。
+        if (_handle != nint.Zero && _opened)
         {
+            T("safeClose>dll:Close");
             try { _close?.Invoke(); } catch { /* ignore */ }
+            T("safeClose<dll:Close");
         }
+        _opened = false;
         _state = ProbeLifecycleState.Disconnected;
         _watchHz = 0;
         _connectedDevice = "";
@@ -549,56 +656,73 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     {
         if (_handle == nint.Zero || _state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
             return false;
-        if (_isConnected is null) return _state != ProbeLifecycleState.Disconnected;
-
-        try
-        {
-            if (_isConnected() == 1) return true;
-        }
-        catch
-        {
-            // 探针被拔出时 DLL 可能直接抛错，视为掉线
-        }
-
+        // IsConnected 同样是 DLL 调用，必须与读写/连接串行化。
+        T("poll>enter");
         lock (_sync)
         {
+            T("poll>lock");
+            if (_dllPoisoned)
+            {
+                _state = ProbeLifecycleState.Disconnected;
+                return false;
+            }
+            if (_isConnected is null) return _state != ProbeLifecycleState.Disconnected;
+
+            try
+            {
+                T("poll>dll:IsConnected");
+                if (_isConnected() == 1) return true;
+            }
+            catch
+            {
+                // 探针被拔出时 DLL 可能直接抛错，视为掉线
+            }
+
             SafeClose();
+            return false;
         }
-        return false;
     }
 
     public (bool Ok, string Message) CoreControl(string action, int coreIndex = 0, bool syncAllCores = false)
     {
+        if (_dllPoisoned)
+            return (false, "PROBE_DLL_POISONED: J-Link DLL 状态失效，请重启 ARMDebugPro");
         if (_state == ProbeLifecycleState.Disconnected)
             return (false, "目标未连接");
 
         var norm = action.ToLowerInvariant();
         try
         {
-            switch (norm)
+            // halt / go / reset 全是 DLL 调用，必须与读写、状态巡检串行化。
+            T($"ctl>{norm} enter");
+            lock (_sync)
             {
-                case "halt":
-                case "stop":
-                    _halt?.Invoke();
-                    _state = ProbeLifecycleState.ConnectedHalted;
-                    break;
-                case "run":
-                case "go":
-                    _go?.Invoke();
-                    _state = ProbeLifecycleState.ConnectedRunning;
-                    break;
-                case "reset":
-                    _reset?.Invoke();
-                    _go?.Invoke();
-                    _state = ProbeLifecycleState.ConnectedRunning;
-                    break;
-                case "resetandhalt":
-                    _reset?.Invoke();
-                    _halt?.Invoke();
-                    _state = ProbeLifecycleState.ConnectedHalted;
-                    break;
-                default:
-                    return (false, $"未知的内核动作: {action}");
+                T("ctl>lock");
+                switch (norm)
+                {
+                    case "halt":
+                    case "stop":
+                        _halt?.Invoke();
+                        _state = ProbeLifecycleState.ConnectedHalted;
+                        break;
+                    case "run":
+                    case "go":
+                        _go?.Invoke();
+                        _state = ProbeLifecycleState.ConnectedRunning;
+                        break;
+                    case "reset":
+                        _reset?.Invoke();
+                        _go?.Invoke();
+                        _state = ProbeLifecycleState.ConnectedRunning;
+                        break;
+                    case "resetandhalt":
+                        _reset?.Invoke();
+                        _halt?.Invoke();
+                        _state = ProbeLifecycleState.ConnectedHalted;
+                        break;
+                    default:
+                        return (false, $"未知的内核动作: {action}");
+                }
             }
         }
         catch (Exception ex)
@@ -612,6 +736,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
 
     public (bool Ok, byte[] Data, string? Error) ReadMemory(ulong address, int length, int coreIndex = 0)
     {
+        if (_dllPoisoned)
+            return (false, Array.Empty<byte>(), "PROBE_DLL_POISONED: J-Link DLL 状态失效，请重启 ARMDebugPro");
         if (_state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
             return (false, Array.Empty<byte>(), "TARGET_DISCONNECTED");
         if (length <= 0)
@@ -622,21 +748,31 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         IntPtr buf = Marshal.AllocHGlobal(length);
         try
         {
-            var sw = Stopwatch.StartNew();
-            int rc = _readMem!((uint)address, (uint)length, buf);
-            if (rc < 0)
+            // J-Link DLL 非线程安全：内存读必须与寄存器/连接/烧录等所有调用串行化。
+            // 之前未持锁，WebView2 轮询与 CLI 请求并发进入 DLL，导致串扰（读到别的请求的数据），
+            // 严重时把 DLL 内部状态搞坏、整个后端卡死（所有探针端点超时）。
+            T($"memR>enter 0x{address:X8}+{length}");
+            lock (_sync)
             {
-                // 仅当探针确实已掉线才降级为断开；总线错误（外设时钟未开、地址不可读）保留会话
-                if (_isConnected is not null && _isConnected() == 1)
-                    return (false, Array.Empty<byte>(), $"MEMORY_READ_FAILED: J-Link 返回 {rc}（外设时钟未使能或地址不可读）");
-                lock (_sync) { SafeClose(); }
-                return (false, Array.Empty<byte>(), "PROBE_DISCONNECTED");
-            }
+                T("memR>lock");
+                var sw = Stopwatch.StartNew();
+                T("memR>dll:ReadMem");
+                int rc = _readMem!((uint)address, (uint)length, buf);
+                T($"memR<dll rc={rc}");
+                if (rc < 0)
+                {
+                    // 仅当探针确实已掉线才降级为断开；总线错误（外设时钟未开、地址不可读）保留会话
+                    if (_isConnected is not null && _isConnected() == 1)
+                        return (false, Array.Empty<byte>(), $"MEMORY_READ_FAILED: J-Link 返回 {rc}（外设时钟未使能或地址不可读）");
+                    SafeClose();
+                    return (false, Array.Empty<byte>(), "PROBE_DISCONNECTED");
+                }
 
-            var data = new byte[length];
-            Marshal.Copy(buf, data, 0, length);
-            TrackRead(sw.Elapsed.TotalMilliseconds);
-            return (true, data, null);
+                var data = new byte[length];
+                Marshal.Copy(buf, data, 0, length);
+                TrackRead(sw.Elapsed.TotalMilliseconds);
+                return (true, data, null);
+            }
         }
         catch (Exception ex)
         {
@@ -651,6 +787,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
 
     public (bool Ok, string? Error) WriteMemory(ulong address, byte[] data, int coreIndex = 0)
     {
+        if (_dllPoisoned)
+            return (false, "PROBE_DLL_POISONED: J-Link DLL 状态失效，请重启 ARMDebugPro");
         if (_state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
             return (false, "TARGET_DISCONNECTED");
         if (data.Length == 0) return (true, null);
@@ -659,18 +797,26 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         IntPtr buf = Marshal.AllocHGlobal(data.Length);
         try
         {
-            Marshal.Copy(data, 0, buf, data.Length);
-            int rc = _writeMem!((uint)address, (uint)data.Length, buf);
-            if (rc < 0)
+            // 与 ReadMemory 同理：写也必须串行化，否则会与并发读/写互相踩踏缓冲区。
+            T($"memW>enter 0x{address:X8}+{data.Length}");
+            lock (_sync)
             {
-                // 写失败不一定是掉线：目标外设时钟未使能 / 只读寄存器同样返回负值，
-                // 只有实时 IsConnected 明确为 0 时才关闭会话，避免“写一次就断线”。
-                if (_isConnected is not null && _isConnected() == 1)
-                    return (false, $"MEMORY_WRITE_FAILED: J-Link 返回 {rc}（外设时钟未使能或寄存器只读）");
-                lock (_sync) { SafeClose(); }
-                return (false, "PROBE_DISCONNECTED");
+                T("memW>lock");
+                Marshal.Copy(data, 0, buf, data.Length);
+                T("memW>dll:WriteMem");
+                int rc = _writeMem!((uint)address, (uint)data.Length, buf);
+                T($"memW<dll rc={rc}");
+                if (rc < 0)
+                {
+                    // 写失败不一定是掉线：目标外设时钟未使能 / 只读寄存器同样返回负值，
+                    // 只有实时 IsConnected 明确为 0 时才关闭会话，避免“写一次就断线”。
+                    if (_isConnected is not null && _isConnected() == 1)
+                        return (false, $"MEMORY_WRITE_FAILED: J-Link 返回 {rc}（外设时钟未使能或寄存器只读）");
+                    SafeClose();
+                    return (false, "PROBE_DISCONNECTED");
+                }
+                return (true, null);
             }
-            return (true, null);
         }
         catch (Exception ex)
         {
@@ -688,15 +834,19 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
     // 只有取不到实时状态时才回退到生命周期状态。
     private bool IsCoreHalted()
     {
-        if (_isHalted is not null)
-        {
-            try { return _isHalted() == 1; } catch { /* 断开等情况下回退 */ }
-        }
+        // 严禁在此调用 JLINKARM_IsHalted()。
+        // 实测：目标处于「运行态」时该 DLL 调用会偶发永久阻塞（SWD 访问运行中的内核），
+        // 而它持有 _sync，于是所有探针端点永久排队——整站卡死。
+        // 追踪证据：halt?>dll:IsHalted 之后再无任何返回，随后 poll>enter 永远拿不到锁。
+        // 暂停状态由 Connect（连接后立即 Halt）与 CoreControl（halt/go/reset）维护，
+        // 托管状态足以守卫“运行态不得读寄存器”的规则（该规则用于避免 J-Link 弹框）。
         return _state is ProbeLifecycleState.ConnectedHalted or ProbeLifecycleState.ConnectedFault;
     }
 
     public IReadOnlyList<CoreStatus> GetCoreStatuses()
     {
+        if (_dllPoisoned)
+            return new[] { new CoreStatus(0, "Cortex-M (Core 0)", ProbeLifecycleState.Disconnected.ToString(), 0, 0, 0) };
         if (_state == ProbeLifecycleState.Disconnected)
             return new[] { new CoreStatus(0, "Cortex-M (Core 0)", _state.ToString(), 0, 0, 0) };
 
@@ -705,19 +855,26 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
             return new[] { new CoreStatus(0, "Cortex-M (Core 0)", _state.ToString(), 0, 0, 0) };
 
         uint pc = 0, sp = 0, lr = 0;
-        try
+        // /system/status 被 WebView2 高频轮询，这里不持锁就会与 CLI 的 core-regs 并发进入 J-Link DLL，
+        // 正是 core-regs 读出 DLL 字符串（脏值）乃至整个后端卡死的直接原因。
+        T("st>enter");
+        lock (_sync)
         {
-            // ARM 通用寄存器表：14=LR, 15=PC, 17=MSP
-            if (_readReg is not null)
+            T("st>lock");
+            try
             {
-                lr = _readReg(14);
-                pc = _readReg(15);
-                sp = _readReg(17);
+                // ARM 通用寄存器表：14=LR, 15=PC, 17=MSP
+                if (_readReg is not null)
+                {
+                    lr = _readReg(14);
+                    pc = _readReg(15);
+                    sp = _readReg(17);
+                }
             }
-        }
-        catch
-        {
-            // 部分器件/暂停状态下寄存器不可读，保留 0
+            catch
+            {
+                // 部分器件/暂停状态下寄存器不可读，保留 0
+            }
         }
 
         return new[] { new CoreStatus(0, "Cortex-M (Core 0)", _state.ToString(), pc, sp, lr) };
@@ -736,6 +893,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
 
     public (bool Ok, IReadOnlyList<CoreRegister> Registers, string? Error) GetCoreRegisters(int coreIndex = 0)
     {
+        if (_dllPoisoned)
+            return (false, Array.Empty<CoreRegister>(), "PROBE_DLL_POISONED: J-Link DLL 状态失效，请重启 ARMDebugPro");
         if (_state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
             return (false, Array.Empty<CoreRegister>(), "TARGET_DISCONNECTED");
         if (!IsCoreHalted())
@@ -747,8 +906,10 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
 
         try
         {
+            T("regs>enter");
             lock (_sync)
             {
+                T("regs>lock");
                 if (_readReg is null)
                     return (false, Array.Empty<CoreRegister>(), "ARM_REG_READ_UNSUPPORTED");
 
@@ -758,6 +919,7 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
                     try { values[i] = _readReg(indices[i]); }
                     catch { values[i] = 0; }   // 个别器件不支持某编号时记 0，不影响其它寄存器
                 }
+                T("regs<dll loop");
             }
         }
         catch (Exception ex)
@@ -775,6 +937,8 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
 
     public (bool Ok, string? Error) WriteCoreRegister(int registerIndex, uint value, int coreIndex = 0)
     {
+        if (_dllPoisoned)
+            return (false, "PROBE_DLL_POISONED: J-Link DLL 状态失效，请重启 ARMDebugPro");
         if (_state is ProbeLifecycleState.Disconnected or ProbeLifecycleState.Connecting)
             return (false, "TARGET_DISCONNECTED");
         if (!IsCoreHalted())
@@ -786,6 +950,7 @@ public sealed class JLinkProbeBackend : IProbeBackend, IDisposable
         {
             lock (_sync)
             {
+                T("wreg>lock");
                 if (_writeReg is null)
                     return (false, "ARM_REG_WRITE_UNSUPPORTED");
                 // 调试器约定：写 PC(xPSR) 等编号直接映射到 J-Link 寄存器索引

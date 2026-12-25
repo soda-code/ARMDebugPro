@@ -101,7 +101,7 @@
 | `GET /api/v1/artifacts/summary` | 获取当前已加载编译产物的元信息与内存占用摘要 | Query: `coreIndex=0`；返回 Flash/RAM 静态占用字节与百分比、工具链、DWARF 状态、缓存命中态与文件更新时间 |
 | `GET /api/v1/artifacts/sections` | 查询编译产物的段表与 `PT_LOAD` 烧录路由表 | Query: `coreIndex=0`、`type=all\|loadable\|sections`；返回每段的 `name`、`vma`、`lma`、`size`、`flags`、`crc32` 及建议路由目标（`InternalFlash` / `ExternalFlash` / `Sram`） |
 | `GET /api/v1/artifacts/symbols/type` | **惰性展开复合符号（结构体/联合体/数组/位域/枚举）定义** | Query: `symbol=g_motor_ctrl`、`coreIndex=0`、`maxDepth=2`；返回各成员名称、相对偏移、绝对地址、基础类型、位域偏移/位宽及枚举键值表 |
-| `GET /api/v1/artifacts/addr2line` | **按指令/数据地址反查函数名、符号与源码行号** | Query: `address=0x08004A2C`、`coreIndex=0`；返回所属函数（含 Demangled 名）、源文件路径、行号、列号或所属全局变量及成员偏移 |
+| `GET /api/v1/artifacts/addr2line` | **按指令/数据地址反查所属函数或全局变量** | Query: `address=0x08004A2C`、`coreIndex=0`；以符号区间 `[address, address+size)` 判定命中（优先查独立存放的函数符号索引，Thumb 函数已掩掉 `st_value` 的 bit0），返回 `found`、`symbol`、`typeName`、`offset`、`size`。未命中时返回 `found=false` 且各字段为 `null`，不做任何最近符号猜测。`file`/`line` 暂不提供（`ArtifactSymbol` 未携带 DWARF 行号表），恒为 `null` |
 | `POST /api/v1/artifacts/cache/clear` | 清理本地 SHA-256 编译产物解析缓存 | Body: `{}`；返回清理的缓存文件数与释放字节数 |
 
 #### 10.3 子界面全量数据读取、符号搜索添加与写入接口

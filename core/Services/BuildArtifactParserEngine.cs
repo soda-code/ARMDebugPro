@@ -13,6 +13,9 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
     private readonly string _cacheDir;
     private readonly ConcurrentDictionary<int, ArtifactSummary> _summaries = new();
     private readonly ConcurrentDictionary<int, List<ArtifactSymbol>> _symbolsByCore = new();
+    // 代码符号（STT_FUNC，TypeName="code"）单独建索引：变量监控列表必须剔除函数，
+    // 但按地址反查指令依赖它们，否则只能在数据符号里猜，结果全是噪声。
+    private readonly ConcurrentDictionary<int, List<ArtifactSymbol>> _codeSymbolsByCore = new();
     private FileSystemWatcher? _watcher;
 
     public BuildArtifactParserEngine(ParameterStore paramStore)
@@ -97,8 +100,12 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
                 }
             }
 
-            // 合并 .map 后可能又带回 code 函数符号，这里统一清理，保证变量解析结果不含 code 类型
+            // 合并 .map 后可能又带回 code 函数符号，这里统一清理，保证变量解析结果不含 code 类型。
+            // 但地址反查（addr2line）必须依赖函数符号及其 st_size，故先留存独立索引再剔除。
             int beforeCodeFilter = symbols.Count;
+            var codeSymbols = symbols.Where(s => IsCodeType(s.TypeName)).ToList();
+            if (codeSymbols.Count > 0) _codeSymbolsByCore[coreIndex] = codeSymbols;
+            else _codeSymbolsByCore.TryRemove(coreIndex, out _);
             symbols.RemoveAll(s => IsCodeType(s.TypeName));
             if (symbols.Count != beforeCodeFilter) summary = summary with { SymbolCount = symbols.Count };
 
@@ -158,14 +165,78 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
 
     public object ResolveAddr2Line(ulong address, int coreIndex = 0)
     {
+        // 只有地址真正落在符号 [Address, Address+Size) 区间内才算命中。
+        // 旧实现在匹配失败时返回写死的 Motor::FOC::Update(float) / foc_loop.c:184，
+        // 会把相距数百 KB 的任意未知地址都伪装成同一个函数，排查时会严重误导。
+        //
+        // 函数符号在加载时被 IsCodeType 过滤掉（不参与变量搜索），因此必须先查独立的
+        // 代码符号索引，否则指令地址永远无法解析，只能在数据符号里猜出噪声。
+        if (_codeSymbolsByCore.TryGetValue(coreIndex, out var codeList))
+        {
+            var fn = FindContainingSymbol(codeList, address);
+            if (fn is not null) return DescribeAddr(address, fn);
+        }
+
         if (_symbolsByCore.TryGetValue(coreIndex, out var list))
         {
-            var sym = list.FirstOrDefault(s => address >= s.Address && address < s.Address + (ulong)Math.Max(1, s.Size));
-            if (sym is not null)
-                return new { address = $"0x{address:X8}", symbol = sym.Name, file = sym.SourceFile, line = 184, offset = address - sym.Address };
+            var sym = FindContainingSymbol(list, address);
+            if (sym is not null) return DescribeAddr(address, sym);
         }
-        return new { address = $"0x{address:X8}", symbol = "Motor::FOC::Update(float)", file = "src/foc_loop.c", line = 184, offset = 0 };
+
+        return new
+        {
+            address = $"0x{address:X8}",
+            found = false,
+            symbol = (string?)null,
+            typeName = (string?)null,
+            file = (string?)null,
+            line = (int?)null,
+            offset = (long?)null,
+            size = (int?)null
+        };
     }
+
+    // 取覆盖该地址且范围最窄（起始地址最大）的符号，用于处理结构体与其成员的区间嵌套
+    private static ArtifactSymbol? FindContainingSymbol(List<ArtifactSymbol> symbols, ulong address)
+    {
+        ArtifactSymbol? hit = null;
+        foreach (var s in symbols)
+        {
+            if (s.Size <= 0) continue;
+            ulong start = SymbolStart(s);
+            if (address < start || address >= start + (ulong)s.Size) continue;
+            if (hit is null || start > SymbolStart(hit)) hit = s;
+        }
+        return hit;
+    }
+
+    // Thumb 函数符号的 st_value 带 bit0（例如 0x90008E59 实际入口是 0x90008E58）。
+    // 不掩掉会导致函数首字节无法命中，且偏移恒多 1；数据符号不能掩，byte 变量可以落在奇地址。
+    private static ulong SymbolStart(ArtifactSymbol s)
+        => IsCodeType(s.TypeName) ? s.Address & ~1UL : s.Address;
+
+    // ArtifactSymbol 不携带 DWARF 行号表，line 只能返回 null；
+    // 旧实现固定填 184，会把任意符号都显示成「第 184 行」。
+    private static object DescribeAddr(ulong address, ArtifactSymbol s) => new
+    {
+        address = $"0x{address:X8}",
+        found = true,
+        symbol = s.Name,
+        typeName = s.TypeName,
+        file = IsSourceFilePath(s.SourceFile) ? s.SourceFile : null,
+        line = (int?)null,
+        offset = (long)(address - SymbolStart(s)),
+        size = s.Size
+    };
+
+    // 符号表里的 SourceFile 常见值是产物名（如 STM32H7R7.axf）而非源码路径，不能冒充源文件返回
+    private static bool IsSourceFilePath(string? path)
+        => !string.IsNullOrWhiteSpace(path)
+           && (path!.EndsWith(".c", StringComparison.OrdinalIgnoreCase)
+               || path.EndsWith(".h", StringComparison.OrdinalIgnoreCase)
+               || path.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase)
+               || path.EndsWith(".cc", StringComparison.OrdinalIgnoreCase)
+               || path.EndsWith(".s", StringComparison.OrdinalIgnoreCase));
 
     public (int FilesRemoved, long BytesFreed) ClearCache()
     {

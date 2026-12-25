@@ -19,6 +19,53 @@ namespace ArmDebugPro.Core.Gateway;
 
 public sealed partial class KestrelGatewayHost
 {
+    // MCU 滴答符号的解析结果缓存：产物重新加载（sha256 变化）时自动失效。
+    // 避免每次采样都线性扫描符号表。
+    private ArtifactSymbol? _mcuTickSymbol;
+    private string? _mcuTickSymbolSha;
+
+    // MCU 端 SysTick 采样，由 /watch/snapshot 与 /watch/timing 共同驱动。
+    // 原先只在 /watch/timing 里入队：前端若只轮询快照，5 秒窗口内样本不足 2 个，
+    // mcuTickHz 会长期为 0（首次查询必然为 0）。
+    private (uint Tick, ulong? Address) SampleMcuTick()
+    {
+        var sym = ResolveMcuTickSymbol();
+        if (sym is null) return (0, null);
+
+        var (ok, data, _) = _arbiter.Backend.ReadMemory(sym.Address, 4, 0);
+        if (!ok || data.Length < 4) return (0, sym.Address);
+
+        uint tick = BitConverter.ToUInt32(data, 0);
+        // 符号表加载前读到的 0 不入窗口，否则 (0 -> 真实值) 会被当成一次异常跳变
+        if (tick == 0) return (0, sym.Address);
+
+        var nowUtc = DateTime.UtcNow;
+        if (_mcuTickSamples.TryPeek(out var last) && last.Tick != 0)
+        {
+            double dt = (nowUtc - last.Ts).TotalSeconds;
+            long diff = tick >= last.Tick
+                ? (long)(tick - last.Tick)
+                : (long)tick + 0x100000000L - last.Tick;
+            if (dt > 0 && diff / dt > 100_000) _mcuTickSamples.Clear(); // 异常跳变：重置窗口
+        }
+
+        _mcuTickSamples.Enqueue((nowUtc, tick));
+        while (_mcuTickSamples.Count > 400) _mcuTickSamples.TryDequeue(out _);
+        return (tick, sym.Address);
+    }
+
+    private ArtifactSymbol? ResolveMcuTickSymbol()
+    {
+        string? sha = _artifacts.GetSummary(0)?.Sha256;
+        if (!string.Equals(sha, _mcuTickSymbolSha, StringComparison.Ordinal))
+        {
+            _mcuTickSymbolSha = sha;
+            _mcuTickSymbol = _artifacts.SearchSymbols("uwTick", 0, "all", true, false, 32)
+                .FirstOrDefault(s => s.Name == "uwTick");
+        }
+        return _mcuTickSymbol;
+    }
+
     private void MapWatchEndpoints(WebApplication app)
     {
         // --- Watch & Symbol Search/Add (§10.3) ---
@@ -281,6 +328,9 @@ public sealed partial class KestrelGatewayHost
             _snapSamples.Enqueue((DateTime.UtcNow, swSample.Elapsed.TotalMilliseconds));
             while (_snapSamples.Count > 2000) _snapSamples.TryDequeue(out _);
 
+            // 顺带推进 MCU 滴答采样窗口：mcuTickHz 不再依赖 /watch/timing 是否被轮询
+            SampleMcuTick();
+
             return Ok(snap);
         });
 
@@ -295,29 +345,9 @@ public sealed partial class KestrelGatewayHost
             double avg = arr.Length > 0 ? arr.Average(s => s.Ms) : 0;
             double max = arr.Length > 0 ? arr.Max(s => s.Ms) : 0;
 
-            // 从符号表定位 HAL 的 uwTick，按 u32 解码目标内存；5 秒窗口计算真实 tick 频率
-            var tickSym = _artifacts.SearchSymbols("uwTick", 0, "all", true, false, 32)
-                .FirstOrDefault(s => s.Name == "uwTick");
-            uint mcuTick = 0;
-            if (tickSym is not null)
-            {
-                var (tok, td, _) = _arbiter.Backend.ReadMemory(tickSym.Address, 4, 0);
-                if (tok && td.Length >= 4) mcuTick = BitConverter.ToUInt32(td, 0);
-            }
-            // 符号表加载前 mcuTick=0，加载后跳到真实计数值；此类跳变不计入频率
-            if (mcuTick != 0)
-            {
-                if (_mcuTickSamples.TryPeek(out var lastTick) && lastTick.Tick != 0)
-                {
-                    double dt = (nowUtc - lastTick.Ts).TotalSeconds;
-                    long diff = mcuTick >= lastTick.Tick
-                        ? (long)(mcuTick - lastTick.Tick)
-                        : (long)mcuTick + 0x100000000L - lastTick.Tick;
-                    if (dt > 0 && diff / dt > 100_000) _mcuTickSamples.Clear(); // 异常跳变：重置窗口
-                }
-                _mcuTickSamples.Enqueue((nowUtc, mcuTick));
-            }
-            while (_mcuTickSamples.Count > 200) _mcuTickSamples.TryDequeue(out _);
+            // MCU 端 SysTick：采样与统计解耦，队列由 SampleMcuTick 统一维护
+            var (mcuTick, mcuTickAddr) = SampleMcuTick();
+
             while (_mcuTickSamples.TryPeek(out var th) && th.Ts < cutoff) _mcuTickSamples.TryDequeue(out _);
             var ta = _mcuTickSamples.ToArray();
             double tickSpan = ta.Length > 1 ? (ta[^1].Ts - ta[0].Ts).TotalSeconds : 0;
@@ -343,7 +373,7 @@ public sealed partial class KestrelGatewayHost
                 state = _arbiter.Backend.State.ToString(),
                 mcuTick,
                 mcuTickHz = tickSpan > 0 ? Math.Round(totalTicks / tickSpan, 1) : 0,
-                mcuTickAddress = tickSym is not null ? $"0x{tickSym.Address:X8}" : null,
+                mcuTickAddress = mcuTickAddr.HasValue ? $"0x{mcuTickAddr.Value:X8}" : null,
                 serverTime = DateTime.Now.ToString("HH:mm:ss.fff")
             });
         });
