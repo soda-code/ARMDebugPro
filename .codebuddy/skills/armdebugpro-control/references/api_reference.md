@@ -85,6 +85,8 @@
 | GET | `/params/export` / POST `/params/import` | 导出/导入全量参数。`import` **自动跳过只读/派生键**（如 `probe.deviceFamily`、`symbols.svdSourceMode`），返回 `{imported}` 为实际写入计数（通常比快照键数少）；键类型/取值非法 → `400 INVALID_PARAM_RANGE` |
 | GET | `/probe/dll/candidates` | 返回候选 SEGGER DLL 目录与已加载 `loadedPath`/`loadedVersion` |
 
+> **前置门禁数据源**：`/system/status` 是 `armpro.py preflight` 的判定来源——`connected`、`state`（见 §5）、`device`、`deviceFamily`、`probes[].serialNumber/model/dllVersion`。门禁规则：`connected!=true` 或 `state==Disconnected` 判失败；`device` 为空或与实际不符（`--expect-device`）判失败；`--verify-idcode` 时读 `DBGMCU_IDCODE(0x5C001000)` 交叉核验，值为 `0x00000000`/`0xFFFFFFFF` 视为未真正连到目标。**未通过不得继续任何测试/写操作，也不得报告“通过”。**
+
 ### 6.2 探针连接与内核控制
 
 | 方法 | 路径 | 正文/查询 |
@@ -115,6 +117,8 @@
 | GET | `/memory/read?address=&length=&coreIndex=` | 读内存，`length` 字节（夹取 `[1,16384]`，默认 256）；`address` 非法 → `400 INVALID_PARAM_RANGE`；命中 XIP 守卫未 bypass → `409 XIP_NOT_MAPPED` |
 | POST | `/memory/write` | `{ "address": hex, "data": "<hex 字符串>" }`；缺字段 / `address` 非法 / `data` 非偶数长度十六进制 → `400 INVALID_PARAM_RANGE` |
 | GET | `/memory/search?startAddress=&length=&pattern=&encoding=&bypassXipGuard=` | 内存搜索：`length` 夹取 `[1,16384]`（默认 1024）；`encoding=hex` 或 `pattern` 以 `0x` 开头时按十六进制解析（`0x` 前缀不计入长度，允许空格/短横线分隔；奇数长度报 `400`），否则按 UTF-8 文本搜索；命中 XIP `0x90000000..0x9FFFFFFF` 且 `mem.xipGuardEnabled` 时返回 `409 XIP_NOT_MAPPED`，可用 `bypassXipGuard=true` 跳过。返回 `{ startAddress, length, pattern, encoding: "hex"\|"text", matchCount, matches[] }`（最多 1024 个命中） |
+
+> **判成功的读写校验**：`/memory/write` 没有内建校验，写后必须再 `/memory/read` 读回比对；`/registers/write` 可传 `verify=true` 由后端回读，不一致返回 `REGISTER_VERIFY_FAILED`。`/registers/read`、`/core/registers`（内核寄存器组）在运行态会返回 `TARGET_NOT_HALTED`，读前先 `/core/control {action:"halt"}`。
 
 ### 6.5 诊断
 
@@ -154,7 +158,7 @@
 | `/rtt/*` | RTT 读取/配置 |
 | `/serial/*` | 串口收发 |
 
-### 6.9 人工操作确认（human-in-the-loop）
+### 6.9 人工操作确认与物理采样（human-in-the-loop）
 
 | 方法 | 路径 | 正文 |
 |---|---|---|
@@ -176,14 +180,17 @@
 - 响应 `data`：`{ confirmed, timedOut, reason, allMatched: bool, matchedCount: int, changedCount: int, variables: [ { name, address, type, size, expect, compare, source, before: { valid, value, display, error }, after: { valid, value, display, error }, changed: bool, matched: bool\|null, status: "OK"\|"MISMATCH"\|"READ_FAILED"\|"UNRESOLVED", error: str\|null } ] }`。
 - 审计日志追加 `，变量 x/y 符合预期`。
 - 对应 CLI：`armpro.py confirm --kind ... --hold <秒> [--var NAME[=期望] ...] [--no-watch]`。
+- **用于物理采样/人工激励**：故障复现或验证依赖人工物理动作（按键、刷卡、拔插线缆、断电重启、外部信号激励、万用表/示波器读点等）时，用本弹框让人在正确时机操作；端点仅对 `variables` 做弹框前后校验，若还需寄存器/内存前后取证，应在调用前后另用 `/registers/read`、`/memory/read` 各读一次比对（读内核寄存器前须先 `halt`）。
 
 ## 7. 逃生口
 
 需要调用未在 `armpro.py` 封装的接口时，用通用子命令直接透传：
 
 ```bash
-python scripts/armpro.py get  /api/v1/watch/snapshot --json
+python scripts/armpro.py --json get  /api/v1/watch/snapshot
 python scripts/armpro.py post /api/v1/core/control '{"action":"resetandhalt","coreIndex":0}'
 ```
 
 `get`/`post` 与其余命令同样遵循信封解析、退出码与认证规则（默认 `X-ArmDebug-LocalUI: 1`）。
+
+> 注意：`--json` / `--session` / `--bearer` / `--timeout` 是**全局参数，须写在子命令之前**。`armpro.py get ... --json` 会因 `get` 子解析器不认识 `--json` 而报 `unrecognized arguments`。

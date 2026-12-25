@@ -1,3 +1,4 @@
+3
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """armpro.py - 通过本地 HTTP 网关驱动 ARMDebugPro，用于问题排查与自动化测试。
@@ -85,10 +86,95 @@ def pid_alive(pid):
         out = subprocess.run(
             ["tasklist", "/FI", "PID eq %s" % pid, "/NH"],
             capture_output=True, text=True, timeout=5,
+            encoding="utf-8", errors="replace",
         )
         return str(pid) in (out.stdout or "")
     except Exception:
         return None
+
+
+# --------------------------------------------------------------------------- #
+# 软件（ARMDebugPro.exe）定位 / 启动 —— 调用 skill 的前提是软件必须已打开
+# --------------------------------------------------------------------------- #
+def resolve_app_exe(explicit=None):
+    """定位 ARMDebugPro.exe（用于 open-app / --auto-launch）。
+
+    查找顺序：显式 --app → 环境变量 ARMDEBUG_APP → 从脚本目录向上回溯仓库根的
+    dist/ARMDebugPro.exe → 当前目录 dist/ARMDebugPro.exe。
+    显式指定时即使不存在也原样返回，便于给出准确报错。
+    """
+    if explicit:
+        return explicit
+    candidates = []
+    env = os.environ.get("ARMDEBUG_APP")
+    if env:
+        candidates.append(env)
+    root = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(6):
+        candidates.append(os.path.join(root, "dist", "ARMDebugPro.exe"))
+        root = os.path.dirname(root)
+    candidates.append(os.path.join(os.getcwd(), "dist", "ARMDebugPro.exe"))
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
+def launch_app(exe_path, headless=False):
+    """启动 ARMDebugPro 软件（独立进程，不随本 CLI 退出）。返回 Popen。"""
+    cmd = [exe_path] + (["--headless"] if headless else [])
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | \
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        return subprocess.Popen(cmd, **kwargs)
+    except Exception as e:
+        print("启动 ARMDebugPro 失败：%s（路径=%s）" % (e, exe_path), file=sys.stderr)
+        sys.exit(3)
+
+
+def _gateway_ok(base, timeout=2.0):
+    """轻量探测网关是否可用（不触发 sys.exit，供等待循环使用）。"""
+    try:
+        req = urllib.request.Request(
+            base.rstrip("/") + "/api/v1/system/status",
+            headers={LOCALUI_NAME: LOCALUI_VALUE, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _wait_for_session(explicit, timeout=30.0, interval=0.5):
+    """启动后轮询：直到 session.json 出现、pid 存活且网关可用。返回 session 或 None。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = find_session(explicit)
+        if s and s.get("endpoint") and pid_alive(s.get("pid")) is not False \
+                and _gateway_ok(s["endpoint"]):
+            return s
+        time.sleep(interval)
+    return None
+
+
+def cmd_open_app(args):
+    """启动/确认 ARMDebugPro 软件已在运行。软件必须先打开，网关才可用。"""
+    exe = resolve_app_exe(args.app)
+    if not exe or not os.path.isfile(exe):
+        print("未找到 ARMDebugPro 可执行文件（默认查找 dist/ARMDebugPro.exe）。请用 --app 指定路径。",
+              file=sys.stderr)
+        sys.exit(3)
+    if args.pid and pid_alive(args.pid) is not False:
+        print("ARMDebugPro 已在运行（pid=%s），无需重复启动。" % args.pid)
+        return
+    print("启动 ARMDebugPro：%s%s" % (exe, "  --headless" if args.headless else ""))
+    launch_app(exe, headless=bool(args.headless))
+    sess = _wait_for_session(args.session, timeout=args.timeout)
+    if not sess:
+        print("已启动但网关在 %.0fs 内未就绪，请检查软件界面/日志。" % args.timeout, file=sys.stderr)
+        sys.exit(3)
+    print("ARMDebugPro 已就绪：%s（pid=%s）" % (sess.get("endpoint"), sess.get("pid")))
 
 
 # --------------------------------------------------------------------------- #
@@ -233,6 +319,63 @@ def cmd_check_popup(args, session):
     print("OK: 未检出任何 J-Link/SEGGER 原生窗口（pid=%s）" % pid)
 
 
+def cmd_preflight(cli, args):
+    """硬性前置门禁：未连接真实目标 / 型号不符 → 退出码非 0，调用方不得继续、不得判通过。"""
+    env = cli.call("GET", "/api/v1/system/status")
+    if not env.get("ok"):
+        err = env.get("error") or {}
+        print("PRECHECK FAIL  网关状态不可读：%s（HTTP %s）" % (
+            err.get("message", "?"), env.get("_status")), file=sys.stderr)
+        sys.exit(3)
+    d = env.get("data") or {}
+    state = d.get("state") or "Unknown"
+    connected = bool(d.get("connected")) or state.startswith("Connected")
+    device = d.get("device")
+    family = d.get("deviceFamily")
+    probes = d.get("probes") or []
+    probe = probes[0] if probes else {}
+
+    print("PRECHECK  version=%s  state=%s  connected=%s" % (
+        d.get("version", "?"), state, connected))
+    print("          device=%s  deviceFamily=%s" % (device, family))
+    if probe:
+        print("          probe: model=%s  sn=%s  dll=%s" % (
+            probe.get("model", "?"), probe.get("serialNumber", "?"),
+            probe.get("dllVersion", "?")))
+
+    problems = []
+    # 1) 必须已连接真实目标（连不上就不许继续）
+    if not connected or state == "Disconnected":
+        problems.append("未连接真实目标（state=%s, connected=%s）——请先 connect 再操作" % (state, connected))
+    if args.require_halted and state != "ConnectedHalted":
+        problems.append("要求已暂停，但 state=%s（先 halt）" % state)
+    # 2) 型号必须存在且（可选）严格匹配
+    if not device:
+        problems.append("未读到单片机型号 probe.device（为空）")
+    elif args.expect_device and str(device).strip().lower() != args.expect_device.strip().lower():
+        problems.append("单片机型号不符：期望 %s，实际 %s" % (args.expect_device, device))
+    # 3) 可选：读 DBGMCU_IDCODE 交叉核验真实芯片（能抓到“架构对但型号/连接不对”）
+    if args.verify_idcode and connected:
+        r = cli.call("GET", "/api/v1/registers/read?address=0x5C001000&width=4&coreIndex=0")
+        if r.get("ok"):
+            rd = r.get("data") or {}
+            val = rd.get("value")
+            dev_id = ((val >> 12) & 0xFFFF) if isinstance(val, int) else None
+            print("          DBGMCU_IDCODE=%s  DEV_ID=0x%04X" % (rd.get("hex", "?"), dev_id or 0))
+            if val in (0, 0xFFFFFFFF):
+                problems.append("DBGMCU_IDCODE 读到无效值 %s（探针可能未真正连到目标）" % rd.get("hex", "?"))
+        else:
+            problems.append("读 DBGMCU_IDCODE 失败：%s" % ((r.get("error") or {}).get("code", "?")))
+
+    if problems:
+        print("PRECHECK FAIL —— 门禁未通过，禁止继续（不得执行测试/操作，更不得判通过）：", file=sys.stderr)
+        for p in problems:
+            print("  - " + p, file=sys.stderr)
+        sys.exit(3 if (not connected or state == "Disconnected") else 1)
+
+    print("PRECHECK OK —— 已连接真实目标且型号校验通过，可继续。")
+
+
 # --------------------------------------------------------------------------- #
 # 子命令
 # --------------------------------------------------------------------------- #
@@ -248,10 +391,25 @@ def build_parser():
     p.add_argument("--bearer", action="store_true", help="改用 Bearer Token 而非 X-ArmDebug-LocalUI")
     p.add_argument("--timeout", type=float, default=30.0, help="单次请求超时秒（默认 30）")
     p.add_argument("--json", action="store_true", help="输出原始 JSON 信封")
+    p.add_argument("--auto-launch", action="store_true",
+                   help="软件未打开时自动启动 ARMDebugPro（默认不自动启动，直接报错提示先打开软件）")
+    p.add_argument("--app", default=None, help="ARMDebugPro.exe 路径（默认自动查找 dist/ARMDebugPro.exe）")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("open-app", help="启动 ARMDebugPro 软件（调用 skill 前必须先打开软件）")
+    sp.add_argument("--headless", action="store_true", help="以 --headless 方式启动（无 GUI）")
+    sp.add_argument("--pid", type=int, default=None, help="若该 pid 已在运行则跳过启动")
 
     sub.add_parser("status", help="GET /api/v1/system/status")
     sub.add_parser("doctor", help="状态 + 最近日志 + 弹窗自检")
+
+    sp = sub.add_parser("preflight", help="前置门禁：确认已连接真实目标且型号正确（未通过则退出码非 0，禁止继续）")
+    sp.add_argument("--expect-device", default=None,
+                    help="严格校验单片机型号（大小写不敏感）；与实际 probe.device 不一致即判失败")
+    sp.add_argument("--verify-idcode", action="store_true",
+                    help="额外读 DBGMCU_IDCODE(0x5C001000) 交叉核验真实芯片（需已连接）")
+    sp.add_argument("--require-halted", action="store_true",
+                    help="要求内核已暂停（state=ConnectedHalted）")
 
     sp = sub.add_parser("wait-ready", help="轮询直到网关就绪")
     sp.add_argument("--timeout", type=float, default=30.0)
@@ -386,15 +544,35 @@ def main():
     except Exception:
         pass
     args = build_parser().parse_args()
+
+    # 调用 skill 的前提：ARMDebugPro 软件必须已打开（网关由其托管）。先显式处理 open-app。
+    if args.cmd == "open-app":
+        return cmd_open_app(args)
+
     session = find_session(args.session)
 
     # check-popup 不强依赖会话
     if args.cmd == "check-popup":
         return cmd_check_popup(args, session)
 
-    if not session:
-        print("未找到 session.json。请先启动 ARMDebugPro 网关，"
-              "或用 --session 指定路径（默认 %%USERPROFILE%%\\.armdebugpro\\session.json）。",
+    # 软件未打开（无会话 / 进程已退出 / 网关不可用）→ 默认拒绝，提示先打开软件；--auto-launch 可自动拉起
+    gateway_ok = bool(session and _gateway_ok(session.get("endpoint")))
+    if (not gateway_ok) and getattr(args, "auto_launch", False):
+        exe = resolve_app_exe(getattr(args, "app", None))
+        if exe and os.path.isfile(exe):
+            print("软件未打开，--auto-launch 已启用，正在启动 ARMDebugPro：%s" % exe, file=sys.stderr)
+            launch_app(exe, headless=False)
+            session = _wait_for_session(args.session, timeout=args.timeout)
+            gateway_ok = bool(session and _gateway_ok(session.get("endpoint")))
+    if not gateway_ok:
+        print("ERROR: 调用本 skill 前必须先打开 ARMDebugPro 软件——当前未检测到可用的网关"
+              "（%s）。\n"
+              "  请先启动桌面程序（或 `python armpro.py open-app` 自动启动），"
+              "再运行 `python armpro.py wait-ready` 确认就绪；\n"
+              "  若使用非默认路径，用 `--app` 指定 ARMDebugPro.exe，"
+              "或用 `--auto-launch` 让本命令自动拉起软件。"
+              % ("无 session.json，软件可能未启动" if not session
+                 else "session.json 存在但网关未响应或进程已退出（pid=%s）" % session.get("pid")),
               file=sys.stderr)
         sys.exit(3)
 
@@ -408,6 +586,9 @@ def main():
 
     if cmd == "status":
         emit(cli.call("GET", "/api/v1/system/status"), args.json)
+
+    elif cmd == "preflight":
+        cmd_preflight(cli, args)
 
     elif cmd == "doctor":
         st = cli.call("GET", "/api/v1/system/status")

@@ -1,6 +1,6 @@
 ---
 name: armdebugpro-control
-description: 通过本地 HTTP 网关驱动正在运行的 ARMDebugPro 桌面程序，用于问题排查与自动化测试。当需要诊断连接/暂停/烧录/寄存器/内存/弹窗等问题、通过接口批量设定参数或读取全部运行数据（内存搜索、RTT 日志过滤、故障健康度）、验证 J-Link 原生弹窗是否被抑制、或以可复现方式脚本化一次调试会话时使用。触发词：ARMDebugPro、J-Link、探针连接、网关控制、寄存器/内存读写、参数接口设定、内存搜索、RTT 日志、诊断报告、调试自动化、check-popup。
+description: 通过本地 HTTP 网关驱动正在运行的 ARMDebugPro 桌面程序，用于问题排查与自动化测试。**调用本 skill 的前提是 ARMDebugPro 软件必须已打开（脚本内置硬门禁：检测不到软件/网关即报错退出，不自动启动、要求先打开软件）；随后必须先确认单片机型号、并确保已连上真实目标（preflight 门禁，连不上不许继续、不许判通过）**。当需要诊断连接/暂停/烧录/寄存器/内存/弹窗等问题、通过接口批量设定参数或读取全部运行数据（内存搜索、RTT 日志过滤、故障健康度、watch 变量快照与采样时序）、在自动化测试中结合实际操作与寄存器/内存/变量变化判定是否成功（读基线→操作→复读比对 / mcuTick 递增 / confirm --var 期望校验）、排查 bug 时同样以寄存器/内存/变量的前后变化定位根因、需要物理采样/人工激励时用 confirm 弹框让人操作并前后比对、验证 J-Link 原生弹窗是否被抑制、或以可复现方式脚本化一次调试会话时使用。触发词：ARMDebugPro、J-Link、探针连接、网关控制、寄存器/内存读写、参数接口设定、内存搜索、RTT 日志、诊断报告、调试自动化、check-popup、变量变化、寄存器变化、内存变化、前后对比、watch 快照、mcuTick、confirm 变量校验、查 bug、排障定位、物理采样、人工激励、前置门禁、确认型号、确保连接、preflight、打开软件、open-app、启动软件。
 ---
 
 # ARMDebugPro 控制与排障
@@ -14,24 +14,70 @@ ARMDebugPro 启动后会在本机回环地址开一个 Kestrel HTTP 网关，并
 - 排查“连不上 / 暂停失败 / 烧录报错 / 读寄存器返回 TARGET_NOT_HALTED”等现场问题。
 - 验证某次改动（如 v4.42 的 `SuppressGUI 1`）后，J-Link 原生弹窗是否确实不再出现。
 - 用脚本复现一次完整的“连接→暂停→读寄存器→运行”回归流程，作为自动化测试。
+- 在回归测试中**结合实际操作与寄存器/内存/变量变化判定是否成功**：操作前后读寄存器/内存/变量做前后对比、确认 `mcuTick` 递增、或用 `confirm --var` 校验人工操作后变量是否达到期望值。
+- **排查 bug 时同样以寄存器/内存/变量的前后变化定位根因并判定**，而不是只看日志/错误码；**当需要物理采样/人工激励（按键、拔插、断电重启、外部信号等）时，用 `confirm` 弹框**让人在正确时机操作并在前后比对现场数据。
 - 批量读取多个寄存器/内存块，或解析一次系统状态快照。
 
 ## 前置条件
 
-1. ARMDebugPro 已在运行（GUI 或 `--headless`）。首次使用先确认会话文件存在并可读：
+1. **ARMDebugPro 软件必须已打开**（GUI 或 `--headless`）——这是调用本 skill 的**硬前提**：软件没开就没有网关，脚本会直接报错退出（退出码 `3`），**不会**替你判通过或空跑。首次使用先确认会话文件存在并可读：
    - 默认路径 `%USERPROFILE%\.armdebugpro\session.json`；也可用 `--session` 或环境变量 `ARMDEBUG_SESSION` 指定。
    - 该文件含 `endpoint` / `wsEndpoint` / `mcpEndpoint` / `token` / `pid` / `startedAt`。
+   - 软件没开时：先手动打开桌面程序；或运行 `python scripts/armpro.py open-app` 一键启动并等待就绪；或在任意命令加 `--auto-launch` 让其自动拉起。
 2. 已安装 Python 3（仅标准库，无需 pip）。PowerShell 下建议先 `$env:PYTHONUTF8=1` 以避免中文乱码。
+
+## 强制前提：先打开软件（软件没开 → 脚本直接拒绝）
+
+**调用本 skill 做任何测试/排障/操作前，ARMDebugPro 软件必须已经在运行。** 该约束由脚本硬性执行：除 `open-app` / `check-popup` 外，任何子命令在启动时都会探测网关；**检测不到软件/网关可用就打印错误并以退出码 `3` 拒绝执行**，绝不静默继续。默认**不会自动启动软件**（避免在未经确认时拉起进程）；如确需自动拉起可显式加 `--auto-launch`，或用 `open-app`：
+
+```bash
+# 方式一：手动打开软件后，确认网关就绪
+python scripts/armpro.py wait-ready || exit 3
+
+# 方式二：脚本一键启动软件（默认查找 dist/ARMDebugPro.exe，可用 --app 指定）
+python scripts/armpro.py open-app            # 有 GUI
+python scripts/armpro.py open-app --headless # 无 GUI（网关托管内嵌前端）
+
+# 方式三：任意命令加 --auto-launch，未检测到软件时自动拉起再执行
+python scripts/armpro.py --auto-launch preflight --expect-device STM32H7R7L8Hx --verify-idcode
+```
+
+> 退出码 `3` 且提示「调用本 skill 前必须先打开 ARMDebugPro 软件」= 软件没开或网关不可用，应先打开软件再重试，**不得**据此判定被测程序有缺陷或测试通过。
+
+## 前置门禁（强制，任何测试/排障/操作前必做）
+
+**在运行任何测试、排障或写操作之前，必须已完成上一步（软件已打开），并确定单片机型号、确保已连上真实目标；连不上就不许继续，更不许判“通过”。** 该门禁由 `preflight` 子命令强制执行，未通过时退出码非 0，调用方应视同“未连接、不通过”立即中止：
+
+```bash
+# 1) 确保网关就绪
+python scripts/armpro.py wait-ready || exit 1
+
+# 2) 未连接先连接（connect 成功会进入 ConnectedHalted/Running）
+python scripts/armpro.py connect || exit 3
+
+# 3) 门禁：必须已连接 +（建议）严格校验型号 + 交叉核验真实芯片
+python scripts/armpro.py preflight --expect-device STM32H7R7L8Hx --verify-idcode || exit 3
+```
+
+`preflight` 会读取 `/system/status` 并逐项校验：
+- **已连接**：`connected==true` 且 `state` 为 `ConnectedHalted`/`ConnectedRunning`（`Disconnected` 直接判失败，退出码 `3`）。
+- **型号**：`device` 非空；传 `--expect-device <型号>` 时与实际 `probe.device` 严格比对（大小写不敏感），不符判失败（退出码 `1`）。
+- **真实芯片交叉核验**（`--verify-idcode`）：读 `DBGMCU_IDCODE(0x5C001000)`，读到 `0x00000000`/`0xFFFFFFFF` 等无效值说明探针未真正连到目标（退出码 `1`）。
+- `--require-halted`：额外要求内核已暂停（`state==ConnectedHalted`）。
+
+> 通过后输出 `PRECHECK OK`（含 version / state / device / 探针型号与 SN / IDCODE）留痕，才可进入下方测试或排障流程。**没有 `PRECHECK OK` 就不得报告“测试通过”或“功能正常”。**
 
 ## 快速开始
 
 ```bash
-# 等待网关就绪（轮询 /system/status），随后一次体检
+# 软件没开先打开（或手动打开桌面程序）；再等待网关就绪（轮询 /system/status），随后一次体检
+python scripts/armpro.py open-app
 python scripts/armpro.py wait-ready
 python scripts/armpro.py doctor
 
-# 连接探针 → 暂停内核 → 读内核寄存器 → 恢复运行
+# 连接探针 → 前置门禁（型号+连接）→ 暂停内核 → 读内核寄存器 → 恢复运行
 python scripts/armpro.py connect
+python scripts/armpro.py preflight --expect-device STM32H7R7L8Hx --verify-idcode || exit 3
 python scripts/armpro.py halt
 python scripts/armpro.py core-regs
 python scripts/armpro.py run
@@ -41,36 +87,79 @@ python scripts/armpro.py run
 
 ## 排障工作流（问题查找）
 
-按顺序缩小范围，任一步失败即据错误码定位：
+按顺序缩小范围，任一步失败即据错误码定位。**动手前先过前置门禁**：`python scripts/armpro.py preflight --expect-device <型号> --verify-idcode`，确认已连真实目标且型号正确，否则先解决连接问题再排障。**定位根因不能只看日志/错误码——查 bug 同样要"读基线 → 复现 → 复读比对"寄存器 / 内存 / 变量的前后变化来判定故障是否真实发生、发生在哪**（各维度读法与判据见下方「三个必看维度」表）：
 
 1. **确认进程与网关**：`doctor`。若读不到 `session.json` 或 pid 已退出，说明实例没起来或已换新实例——重开程序或重新 `wait-ready`。
 2. **确认探针状态**：`status` 看 `state`（`Disconnected` / `Connecting` / `ConnectedHalted` / `ConnectedRunning`）与 `dllVersion` / `dllPath`。未连接先 `connect`。
 3. **确认目标是否暂停**：读内核寄存器前必须已暂停。若 `core-regs` / 读 PC 返回 `TARGET_NOT_HALTED`，先 `halt`（后端刻意拦截运行态读 PC，以防触发 J-Link 原生弹框，属预期行为）。
-4. **检测原生弹窗**：请求超时（退出码 4）或操作卡住时，运行 `check-popup --seconds 5`。检出即说明有 J-Link/SEGGER 模态框阻塞，应检查 `SuppressGUI` 相关参数与 DLL 版本。
-5. **看日志**：`logs --n 40` 读取审计/运行日志定位失败点；设备侧 RTT 串流用 `rtt-logs --levels ERROR --regex <pattern> --raw` 过滤，`diag-report` 快速判断是否处于 Fault。
-6. **读写验证**：`reg-read` / `mem-read` 核对地址与宽度；怀疑数据被写坏时用 `mem-search` 定位命中位置；写操作确认 `verify` 语义。
+4. **采集基线再复现，前后比对着找根因**：复现前先记录现场——`diag-report`（CFSR/HFSR）、`core-regs`（PC/SP/LR/xPSR）、可疑外设寄存器（`reg-read`）、关键变量（`watch/snapshot`）、可疑内存块（`mem-read`/`mem-search`）；复现动作后再读一次逐项比对。典型证据：`PC` 落在非法/保留地址、`CFSR`/`HFSR` 由 `0` 变非 `0`、关键变量或内存块被意外改写——变化点即故障点。
+5. **检测原生弹窗**：请求超时（退出码 4）或操作卡住时，运行 `check-popup --seconds 5`。检出即说明有 J-Link/SEGGER 模态框阻塞，应检查 `SuppressGUI` 相关参数与 DLL 版本。
+6. **看日志**：`logs --n 40` 读取审计/运行日志定位失败点；设备侧 RTT 串流用 `rtt-logs --levels ERROR --regex <pattern> --raw` 过滤，`diag-report` 快速判断是否处于 Fault。
+7. **读写验证**：`reg-read` / `mem-read` 核对地址与宽度；怀疑数据被写坏时用 `mem-search` 定位命中位置；`mem-write` 无内建校验，写后必须读回比对，`reg-write` 可用 `verify` 语义校验。
+8. **需要物理采样/人工激励时用弹框**：故障复现或验证依赖人工物理动作（按键、刷卡、拔插线缆、断电重启、给外部信号激励、用万用表/示波器读点等）时，用 `confirm` 弹框让人在正确时机操作；弹框前后自动读取相关变量并返回逐项 `before -> after` 与 `allMatched`，寄存器/内存可在 `confirm` 前后各读一次比对差值，一并作为判定依据（见下节「人工操作确认与物理采样」）。
 
 ## 测试工作流（自动化回归）
 
-用脚本串起可复现的断言，退出码即判定结果：
+**先过门禁**：任何测试开始前必须先 `python scripts/armpro.py preflight --expect-device <型号> --verify-idcode` 通过（确认已连真实目标且型号正确），否则立即中止、不得判通过。
+
+**判定原则**：一次测试成功 = 实际操作确实执行 **且** 目标产生可观测的**预期变化**（寄存器 / 内存 / 变量，任选或组合）**且** 无异常信号（原生弹窗 / 故障 / 错误日志）。统一按「读基线 → 执行操作 → 复读比对」判定，退出码与期望值共同作为断言，不能只看接口是否返回 `ok`：
+
+- **读基线**：操作前读取相关寄存器 / 内存 / 变量，记录 `before`。
+- **执行操作**：`connect` / `halt` / `run` / `resetandhalt` / `flash` / `confirm`（人工按键等）。
+- **复读比对**：再读一次得到 `after`，比较差值或与期望值比对；`before`/`after` 任一读取失败（`valid=false`、`error!=null`、`display="--"`）即判失败。
+- **无异常才通过**：`check-popup` 未检出原生弹窗、`diag-report` 为 `Healthy`、`rtt-logs` 无命中错误。
+
+> 读内核寄存器/PC **必须先 `halt`**：运行态会被后端拦截返回 `TARGET_NOT_HALTED`；判断“内核在跑”这类活性改用 `watch/timing` 的 `mcuTick` 递增（运行态可采）。
+
+### 三个必看维度
+
+| 维度 | 读法（命令） | 成功判据 | 失败信号 |
+|---|---|---|---|
+| 寄存器 | `reg-read <addr> --width 4`、`core-regs`（需 `halt`）、`reg-batch` | 关键值符合预期：CPUID(`0xE000ED00`)=Cortex-M7 `0x411FC272`；SP 落在 RAM 区间（如 `0x2400_0000` 起）、PC 落在 Flash/XIP 区间（`0x0800_0000`/`0x9000_0000` 起，视设备）；写后读回一致 | `TARGET_NOT_HALTED`、`REGISTER_READ_FAILED`、读回值≠写入值 |
+| 内存 | `mem-read <addr> --length <n>`、`mem-search`、`mem-write` | 写入后读回一致；期望数据块/模式出现或消失；结构体字段随操作更新 | `MEMORY_ACCESS_FAULT`、`XIP_NOT_MAPPED`、读回不一致 |
+| 变量 | `--json get /api/v1/watch/snapshot`、`--json get /api/v1/watch/timing`、`confirm --var` | 目标变量 `value` 达到期望或发生预期变化；`mcuTick`/`mcuTickHz` 递增说明在运行 | `valid=false`（读失败）、值未变、`confirm` 的 `allMatched=false` |
+
+> 若寄存器/内存大面积读到 `0xA5A5A5A5`（或 `0xAAAAAAAA`）之类填充值，通常说明后端未接真实目标或该区域未初始化，**不能据此判成功**，应先确认探针/目标连接。
+
+### 组合判定示例（读基线 → 操作 → 复读）
 
 ```bash
 python scripts/armpro.py wait-ready || exit 1
 python scripts/armpro.py connect    || exit 1
+python scripts/armpro.py preflight --expect-device STM32H7R7L8Hx --verify-idcode || exit 3
 python scripts/armpro.py halt       || exit 1
-# CPUID @0xE000ED00 应可读（Cortex-M7 常见值 0x411FC272）
+
+# 寄存器基线：CPUID=0x411FC272；内核 PC/SP 是否落在合理区间
 python scripts/armpro.py reg-read 0xE000ED00 --width 4
+python scripts/armpro.py core-regs
+
+# 内存读写自检：写模式→读回比对（示例地址：换成目标中确定空闲的 RAM，勿覆盖栈/全局变量）
+python scripts/armpro.py mem-write 0x24001000 A5A5A5A5
+python scripts/armpro.py mem-read  0x24001000 --length 4      # 应读回 A5A5A5A5
+
+# 变量基线（每项含 path/address/value/display/valid）
+python scripts/armpro.py --json get /api/v1/watch/snapshot
+
+# 实际操作：复位并运行
+python scripts/armpro.py resetandhalt
 python scripts/armpro.py run
-# 断言：无 J-Link 原生弹窗（退出码 2 表示检出，视为失败）
+
+# 变量/活性复读：mcuTick 递增 => 内核确在运行；watch 变量按预期变化
+python scripts/armpro.py --json get /api/v1/watch/timing
+python scripts/armpro.py --json get /api/v1/watch/snapshot
+
+# 异常信号巡检：无原生弹窗、无 Fault
 python scripts/armpro.py check-popup --seconds 3
+python scripts/armpro.py diag-report
 ```
 
-- 期望 `ok=false` 的场景（负向用例）用 `--json` 读取完整信封再判定 `error.code`。
-- Windows 下弹窗检测依赖 `EnumWindows`，仅在 Windows 生效；其他平台会返回未检出。
+- 期望 `ok=false` 的负向用例：用 `--json` 读取完整信封判定 `error.code`；**`--json` 是全局参数，须写在子命令之前**（如 `--json get /api/v1/watch/snapshot`，写成 `... snapshot --json` 会报 `unrecognized arguments`）。
+- Windows 下弹窗检测依赖 `EnumWindows`，仅在 Windows 生效；其他平台返回未检出。
+- 人工介入步骤（按键/刷卡/触摸屏/重启）用 `confirm --var NAME[=期望]` 一次完成“弹框→操作→前后变量比对”，见下节。
 
-## 人工操作确认（人工介入检查点）
+## 人工操作确认与物理采样（人工介入检查点）
 
-测试流程中遇到「按键 / 刷卡 / 触摸屏 / 重启」等必须由人动手的检查点时，用 `confirm` 让桌面程序在 WebView2 界面弹一个模态框，请求会**阻塞**到人工点「确定/取消」：
+测试流程或排障复现中，遇到「按键 / 刷卡 / 触摸屏 / 断电重启 / 拔插线缆 / 外部信号激励」等必须由人动手的**物理采样 / 人工激励**检查点时，用 `confirm` 让桌面程序在 WebView2 界面弹一个模态框，请求会**阻塞**到人工点「确定/取消」；弹框会顺势完成"弹框前读现场 → 人工操作 → 弹框后复读比对"，可作为判定依据：
 
 ```bash
 # 弹框让操作员按下按键；最多等 30 秒，超时自动放行
@@ -92,6 +181,7 @@ python scripts/armpro.py confirm --kind touch --title "请触摸屏幕左上角"
 - `--hold` 为等待秒数（默认 60），会被换算成端点的 `timeoutMs`；客户端超时自动放宽到 `hold+5s`。
 - 无界面（`--headless`）或未注入确认器时，端点直接放行，返回 `reason="no-ui"`。
 - 每个变量结果状态：`OK` / `MISMATCH` / `READ_FAILED` / `UNRESOLVED`；CLI 逐项打印 `before -> after [状态]` 并汇总 `变量校验: matched/total`，`--json` 可读 `allMatched`、`matchedCount`、`changedCount`、`variables[]`。
+- **扩展寄存器/内存前后比对**：`confirm` 只对变量做弹框前后校验；若还需对寄存器/内存取证，可在 `confirm` 前后各跑一次 `reg-read` / `mem-read` 记录基线并复读比对差值，与弹框结果一并作为判定依据（读内核寄存器前仍须 `halt`）。
 
 ## 参数与数据全量接口化
 
@@ -120,6 +210,9 @@ python scripts/armpro.py rtt-logs --levels ERROR --regex "hard ?fault" --limit 5
 python scripts/armpro.py rtt-logs --since-seq 1200 --limit 200 --raw
 # 故障现场健康度（实时读 CFSR/HFSR）
 python scripts/armpro.py diag-report
+# 监控变量快照（path/address/value/display/valid）与采样时序（hz/mcuTick）
+python scripts/armpro.py --json get /api/v1/watch/snapshot
+python scripts/armpro.py --json get /api/v1/watch/timing
 ```
 
 - `set-param` / `params-import`：非法/越界/类型无法转换/只读键 → `400 INVALID_PARAM_RANGE`；`params-import` 会**自动跳过只读/派生键**（如 `probe.deviceFamily`），返回的 `imported` 为实际写入计数，通常比快照键数少。
@@ -132,7 +225,9 @@ python scripts/armpro.py diag-report
 
 | 子命令 | 作用 | 关键参数 |
 |---|---|---|
+| `open-app` | **启动 ARMDebugPro 软件**（调用 skill 前必须先打开软件；默认查找 `dist/ARMDebugPro.exe`） | `--headless` `--pid` |
 | `wait-ready` | 轮询直到网关就绪 | `--timeout` `--interval` |
+| `preflight` | **前置门禁**：确认已连真实目标 + 型号正确，未通过则退出码非 0、禁止继续 | `--expect-device` `--verify-idcode` `--require-halted` |
 | `status` | 系统/探针状态 | — |
 | `doctor` | 状态 + 最近日志 + 弹窗自检 | — |
 | `connect` / `disconnect` | 连接/断开探针 | `--reset`（连接时复位） |
@@ -151,10 +246,10 @@ python scripts/armpro.py diag-report
 | `params` / `set-param` | 读/改参数 | `--prefix` `--keys` / `--dry-run` |
 | `params-schema` / `params-export` / `params-import` / `params-reset` | 参数模式、导出、导入（跳过只读键）、重置 | `--out`（export，写 UTF-8）/ `file`（import）/ `--prefix`（reset） |
 | `check-popup` | 检测 J-Link/SEGGER 原生窗口 | `--seconds` `--interval` `--pid` |
-| `confirm` | 界面弹模态框等待人工操作确认（按键/刷卡/触摸屏/重启等），弹框前后读取现场变量做校验，超时自动放行 | `--kind` `--title` `--message` `--confirm-text` `--cancel-text` `--hold` `--var` `--no-watch` |
+| `confirm` | 界面弹模态框等待人工操作确认（按键/刷卡/触摸屏/断电重启/拔插/物理采样等），弹框前后读取现场寄存器/内存/变量做校验，超时自动放行 | `--kind` `--title` `--message` `--confirm-text` `--cancel-text` `--hold` `--var` `--no-watch` |
 | `get` / `post` | 任意端点逃生口 | path + JSON |
 
-全局参数：`--session` `--bearer` `--timeout` `--json`。
+全局参数：`--session` `--bearer` `--timeout` `--json` `--auto-launch` `--app`。
 
 ## 认证与安全性
 
@@ -169,10 +264,11 @@ python scripts/armpro.py diag-report
 | 0 | 成功（`ok=true`） |
 | 1 | 接口返回 `ok=false`（据 `error.code` 定位） |
 | 2 | 检出 J-Link/SEGGER 原生弹窗（`check-popup`/`post` 解析失败） |
-| 3 | 网络/连接失败（网关未起、端口变化、session 失效） |
+| 3 | 网络/连接失败（**软件未打开/网关未起**、端口变化、session 失效） |
 | 4 | 请求超时（疑似原生弹窗阻塞） |
 
 ## 资源
 
 - `scripts/armpro.py` — 唯一交付脚本，纯标准库 CLI，覆盖上表全部子命令。可直接运行，也可读入按需修改。
+- `scripts/armpro.exe` — 由 `armpro.py` 经 PyInstaller 打包的单文件独立可执行版（**目标机无需安装 Python**）；用法与 `python scripts/armpro.py` 完全一致，把命令里的 `python scripts/armpro.py` 换成 `scripts\armpro.exe` 即可（如 `scripts\armpro.exe wait-ready`）。
 - `references/api_reference.md` — 网关端点、请求字段、响应信封、错误码、端口与会话发现、探针状态枚举的完整参考。排查到端点级问题时查阅。

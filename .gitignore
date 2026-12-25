@@ -30,6 +30,8 @@ desktop.ini
 *.tmp
 *.bak
 *.orig
+__pycache__/
+*.pyc
 
 # ---- 手册/文档体积大，不入库 ----
 *.pdf
