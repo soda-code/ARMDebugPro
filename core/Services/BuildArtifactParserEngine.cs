@@ -134,8 +134,14 @@ public sealed partial class BuildArtifactParserEngine : IBuildArtifactParser, ID
     public IReadOnlyList<ArtifactSymbol> SearchSymbols(
         string? query, int coreIndex = 0, string source = "all", bool onlyAddressable = true, bool onlyRam = false, int limit = 100, bool includeCode = false)
     {
-        if (!_symbolsByCore.TryGetValue(coreIndex, out var list)) return Array.Empty<ArtifactSymbol>();
-        IEnumerable<ArtifactSymbol> seq = list;
+        // 函数符号（TypeName="code"）在加载时被单独存放在 _codeSymbolsByCore，
+        // 只有显式 includeCode 时才并入候选，否则变量搜索会被成百上千个函数名淹没。
+        _symbolsByCore.TryGetValue(coreIndex, out var list);
+        IEnumerable<ArtifactSymbol> seq =
+            list is null ? Enumerable.Empty<ArtifactSymbol>() : list;
+        if (includeCode && _codeSymbolsByCore.TryGetValue(coreIndex, out var codeList))
+            seq = seq.Concat(codeList);
+
         if (onlyAddressable) seq = seq.Where(s => s.IsAddressable);
         // code 是函数/代码标签（STT_FUNC）及其指针别名，不是可监控变量，默认不作为符号搜索候选
         if (!includeCode) seq = seq.Where(s => !IsCodeType(s.TypeName));
