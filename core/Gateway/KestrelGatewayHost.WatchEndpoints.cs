@@ -24,6 +24,14 @@ public sealed partial class KestrelGatewayHost
     private ArtifactSymbol? _mcuTickSymbol;
     private string? _mcuTickSymbolSha;
 
+    // 滴答采样限流：快照接口高频轮询时不必每次都占用一次 USB 往返。
+    // 50ms 间隔在 1kHz 滴答下约 ±2% 精度，足够 mcuTickHz 显示；低频轮询（如 2Hz）完全不受影响。
+    private const int McuTickMinIntervalMs = 50;
+    private readonly object _mcuTickGate = new();
+    private DateTime _mcuTickLastReadUtc = DateTime.MinValue;
+    private uint _mcuTickCachedValue;
+    private ulong? _mcuTickCachedAddress;
+
     // MCU 端 SysTick 采样，由 /watch/snapshot 与 /watch/timing 共同驱动。
     // 原先只在 /watch/timing 里入队：前端若只轮询快照，5 秒窗口内样本不足 2 个，
     // mcuTickHz 会长期为 0（首次查询必然为 0）。
@@ -32,14 +40,27 @@ public sealed partial class KestrelGatewayHost
         var sym = ResolveMcuTickSymbol();
         if (sym is null) return (0, null);
 
-        var (ok, data, _) = _arbiter.Backend.ReadMemory(sym.Address, 4, 0);
-        if (!ok || data.Length < 4) return (0, sym.Address);
+        var nowUtc = DateTime.UtcNow;
+        lock (_mcuTickGate)
+        {
+            // 限流窗口内复用上次读数，连 USB 都不发；锁只保护字段，不覆盖读操作
+            if ((nowUtc - _mcuTickLastReadUtc).TotalMilliseconds < McuTickMinIntervalMs)
+                return (_mcuTickCachedValue, _mcuTickCachedAddress);
+            _mcuTickLastReadUtc = nowUtc; // 先占位：并发请求在本次读完成前直接复用缓存
+        }
 
-        uint tick = BitConverter.ToUInt32(data, 0);
+        var (ok, data, _) = _arbiter.Backend.ReadMemory(sym.Address, 4, 0);
+        uint tick = ok && data.Length >= 4 ? BitConverter.ToUInt32(data, 0) : 0;
+
+        lock (_mcuTickGate)
+        {
+            _mcuTickCachedAddress = sym.Address;
+            if (tick != 0) _mcuTickCachedValue = tick;
+        }
+
         // 符号表加载前读到的 0 不入窗口，否则 (0 -> 真实值) 会被当成一次异常跳变
         if (tick == 0) return (0, sym.Address);
 
-        var nowUtc = DateTime.UtcNow;
         if (_mcuTickSamples.TryPeek(out var last) && last.Tick != 0)
         {
             double dt = (nowUtc - last.Ts).TotalSeconds;
