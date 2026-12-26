@@ -134,7 +134,11 @@
 | POST | `/flash/program` | `{ "filePath": str, "targetScope": str?, "eraseMode": "Sector"\|"Chip"\|"Page"?, "verify": bool, "resetAndRun": bool }` |
 | POST | `/flash/erase` | `{ "eraseMode": "Sector"\|"Chip"\|"Page" }` |
 | GET | `/flash/algorithms` | 可用 FLM 算法列表 |
-| GET | `/artifacts/*` / `/rules` / `/recorder/*` | 符号产物、触发规则、录制相关 |
+| GET | `/artifacts/summary?coreIndex=0` | 编译产物摘要：`filePath`、`format`、`toolchain`、`sha256`、`symbolCount`、**`flashUsedBytes` / `ramUsedBytes`**、`segments[]`（含 `vma`/`lma`/`size`/`routeTarget`）。**不提供芯片总容量**——判断空间是否够只能对比插桩前后增量（见 `instrumentation.md`） |
+| GET | `/artifacts/sections?type=` | 段表与 `PT_LOAD` 烧录路由表（`all`/`loadable`/`sections`），返回每段 `name`/`vma`/`lma`/`size`/`flags`/`crc32` 与 `routeTarget` |
+| GET | `/artifacts/symbols/type?symbol=&maxDepth=` | 惰性展开复合符号（结构体/联合体/数组/位域/枚举）定义 |
+| GET | `/artifacts/addr2line?address=` | 按地址反查符号：严格按 `[address, address+size)` 判定（优先查独立函数符号索引，Thumb 已掩 bit0），返回 `found`/`symbol`/`typeName`/`offset`/`size`；未命中 `found=false` 且各字段为 `null`，不做最近符号猜测；`file`/`line` 恒为 `null` |
+| GET | `/artifacts/*` / `/rules` / `/recorder/*` | 产物缓存清理、触发规则、录制相关 |
 
 ### 6.7 变量监控（Watch）与符号
 

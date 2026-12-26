@@ -517,6 +517,9 @@ def build_parser():
     sp.add_argument("path")
     sp.add_argument("json", nargs="?", default="{}")
 
+    sp = sub.add_parser("delete", help="任意 DELETE，路径如 /api/v1/watch/symbols/g_cnt")
+    sp.add_argument("path")
+
     sp = sub.add_parser("check-popup", help="检测 J-Link/SEGGER 原生弹窗")
     sp.add_argument("--seconds", type=float, default=0.0, help="持续检测时长（0=仅一次）")
     sp.add_argument("--interval", type=float, default=200.0, help="轮询间隔毫秒")
@@ -831,6 +834,9 @@ def main():
             print("post 的 JSON 参数无法解析：%s" % args.json, file=sys.stderr)
             sys.exit(2)
         emit(cli.call("POST", args.path, body), args.json)
+
+    elif cmd == "delete":
+        emit(cli.call("DELETE", args.path), args.json)
 
 
 if __name__ == "__main__":

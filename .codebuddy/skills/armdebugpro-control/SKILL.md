@@ -1,13 +1,15 @@
 ---
 name: armdebugpro-control
-description: 通过本地 HTTP 网关驱动正在运行的 ARMDebugPro 桌面程序，用于问题排查与自动化测试。**调用本 skill 的前提是 ARMDebugPro 软件必须已打开（脚本内置硬门禁：检测不到软件/网关即报错退出，不自动启动、要求先打开软件）；随后必须先确认单片机型号、并确保已连上真实目标（preflight 门禁，连不上不许继续、不许判通过）**。当需要诊断连接/暂停/烧录/寄存器/内存/弹窗等问题、通过接口批量设定参数或读取全部运行数据（内存搜索、RTT 日志过滤、故障健康度、watch 变量快照与采样时序）、在自动化测试中结合实际操作与寄存器/内存/变量变化判定是否成功（读基线→操作→复读比对 / mcuTick 递增 / confirm --var 期望校验）、排查 bug 时同样以寄存器/内存/变量的前后变化定位根因、需要物理采样/人工激励时用 confirm 弹框让人操作并前后比对、验证 J-Link 原生弹窗是否被抑制、或以可复现方式脚本化一次调试会话时使用。触发词：ARMDebugPro、J-Link、探针连接、网关控制、寄存器/内存读写、参数接口设定、内存搜索、RTT 日志、诊断报告、调试自动化、check-popup、变量变化、寄存器变化、内存变化、前后对比、watch 快照、mcuTick、confirm 变量校验、查 bug、排障定位、物理采样、人工激励、前置门禁、确认型号、确保连接、preflight、打开软件、open-app、启动软件。
+description: 通过本地 HTTP 网关驱动正在运行的 ARMDebugPro 桌面程序，用于问题排查与自动化测试。**调用本 skill 的前提是 ARMDebugPro 软件必须已打开（脚本内置硬门禁：检测不到软件/网关即报错退出，不自动启动、要求先打开软件）；随后必须先确认单片机型号、并确保已连上真实目标（preflight 门禁，连不上不许继续、不许判通过）**。当需要诊断连接/暂停/烧录/寄存器/内存/弹窗等问题、通过接口批量设定参数或读取全部运行数据（内存搜索、RTT 日志过滤、故障健康度、watch 变量快照与采样时序）、在自动化测试中结合实际操作与寄存器/内存/变量变化判定是否成功（读基线→操作→复读比对 / mcuTick 递增 / confirm --var 期望校验）、排查 bug 时同样以寄存器/内存/变量的前后变化定位根因、需要物理采样/人工激励时用 confirm 弹框让人操作并前后比对、验证 J-Link 原生弹窗是否被抑制、或以可复现方式脚本化一次调试会话时使用。当只读观测不足以定位、需要临时往程序中注入打印或临时全局变量时，可按下文「临时插桩」流程执行：必须先确认芯片空间有余量（对比 artifacts/summary 插桩前后 flashUsedBytes/ramUsedBytes 增量）并经用户同意，注入点统一标记 DBG-INJECT / dbg_tmp_，且在完成相应工作后强制全部删除、重编译重烧录、通过源码 0 命中与占用回归基线的清理校验。触发词：ARMDebugPro、J-Link、探针连接、网关控制、寄存器/内存读写、参数接口设定、内存搜索、RTT 日志、诊断报告、调试自动化、check-popup、变量变化、寄存器变化、内存变化、前后对比、watch 快照、mcuTick、confirm 变量校验、查 bug、排障定位、物理采样、人工激励、前置门禁、确认型号、确保连接、preflight、打开软件、open-app、启动软件、注入打印、临时全局变量、临时插桩、DBG-INJECT、dbg_tmp_、插桩清理。
 ---
 
 # ARMDebugPro 控制与排障
 
 ## 概述
 
-ARMDebugPro 启动后会在本机回环地址开一个 Kestrel HTTP 网关，并用 `session.json` 广播接入信息。本 skill 提供纯标准库 CLI `scripts/armpro.py`，通过该网关查询状态、连接/暂停/运行探针、读写 ARM 内核寄存器与内存、烧录、读日志，并在 Windows 上检测是否弹出了 J-Link/SEGGER 原生模态框。全程无需对被测程序做任何修改。
+ARMDebugPro 启动后会在本机回环地址开一个 Kestrel HTTP 网关，并用 `session.json` 广播接入信息。本 skill 提供纯标准库 CLI `scripts/armpro.py`，通过该网关查询状态、连接/暂停/运行探针、读写 ARM 内核寄存器与内存、烧录、读日志，并在 Windows 上检测是否弹出了 J-Link/SEGGER 原生模态框。
+
+默认只做**运行时观测**，不改动被测程序。仅当只读手段（watch / 内存 / 寄存器 / 现有 RTT 日志）无法定位时，才允许按「临时插桩」一节往里注入打印或临时全局变量；这类注入属于**临时手段**，工作结束后必须全部删除、重新编译烧录，并通过清理校验，详见 `references/instrumentation.md`。
 
 ## 何时使用
 
@@ -137,7 +139,7 @@ python scripts/armpro.py run
 3. **门禁结论**：`preflight --expect-device <型号> --verify-idcode` 的原始输出（须含 `PRECHECK OK` 与 `DBGMCU_IDCODE`）；未通过则报告写明「阻塞」，不得进入测试。
 4. **现场基线快照（before）**：`diag-report`、`core-regs`（PC/SP/LR/xPSR）、关键 `mem-read`、`watch/snapshot`、`check-popup`——作为操作后复读比对的基准。
 5. **用例清单与判定标准**：逐条写「操作 → 预期可观测变化 → 断言读法 → 失败信号」。
-6. **风险与影响**：哪些用例会写内存/写寄存器/烧录/擦除/复位，覆盖谁的数据、是否先备份、失败如何回滚。
+6. **风险与影响与插桩计划**：哪些用例会写内存/写寄存器/烧录/擦除/复位，覆盖谁的数据、是否先备份、失败如何回滚；**若本次使用临时插桩，必须附插桩台账（文件/行号/类型/内容/观测方式/预计 Flash 与 RAM 增量）与空间余量结论，并取得用户对插桩的明确同意**（规范见 `references/instrumentation.md`）。
 7. **确认请求**：以一句话明确请用户确认，例如「以上为测试前自测报告，确认后我再开始执行用例。」
 
 > 若基线快照本身已异常（`core-regs` 返回字符串/填充值、SP 不在 RAM 区间、`diag-report=Fault`），必须写入「已知异常」并先征求用户意见：是修环境，还是把该异常本身作为被测对象。**不得带病开测，更不得把异常算作通过。**
@@ -213,6 +215,7 @@ python scripts/armpro.py diag-report
 4. **与文档/约定的一致性核对**：文档承诺 vs 实测，逐条判定「一致 / 文档缺陷 / 实现缺陷」。
 5. **未覆盖与受限项**：因环境/权限/风险未执行的用例，写明原因，**不得默认算通过**。
 6. **后续建议**：按优先级排序的修复与补测清单。
+7. **插桩清理结论**（仅当本次使用临时插桩）：台账逐项勾销、源码检索 `DBG-INJECT|dbg_tmp_` 为 0 命中、重新编译烧录后 `artifacts/summary` 的 `flashUsedBytes` / `ramUsedBytes` 与 `sha256` 回到插桩前基线。任一项未通过则记「插桩未清理」，整体**不得**判通过。
 
 > 判定口径复用本 skill「判定原则」与「三个必看维度」：接口 `ok=true` 但目标无预期变化、读到填充值（`0xA5A5A5A5`/`0xAAAAAAAA`）、寄存器落在非法区间，一律不得判通过。
 
@@ -241,6 +244,48 @@ python scripts/armpro.py confirm --kind touch --title "请触摸屏幕左上角"
 - 无界面（`--headless`）或未注入确认器时，端点直接放行，返回 `reason="no-ui"`。
 - 每个变量结果状态：`OK` / `MISMATCH` / `READ_FAILED` / `UNRESOLVED`；CLI 逐项打印 `before -> after [状态]` 并汇总 `变量校验: matched/total`，`--json` 可读 `allMatched`、`matchedCount`、`changedCount`、`variables[]`。
 - **扩展寄存器/内存前后比对**：`confirm` 只对变量做弹框前后校验；若还需对寄存器/内存取证，可在 `confirm` 前后各跑一次 `reg-read` / `mem-read` 记录基线并复读比对差值，与弹框结果一并作为判定依据（读内核寄存器前仍须 `halt`）。
+
+## 临时插桩（注入打印 / 临时全局变量，完成后必须删除）
+
+**定位：最后手段。** 只有只读手段（`watch/snapshot`、`mem-read`、`reg-read`、`diag-report`、现有 `rtt-logs`）已用尽仍无法定位时才允许，且必须同时满足：**用户明确同意**、**芯片空间有余量**、**插桩版固件绝不作为交付物**。
+
+ARMDebugPro 只烧录成品、只做运行时观测，不编译源码——插桩代码由人或 AI 写入工程源码，编译由工程自身构建流程完成。
+
+### 空间检查（先测基线再估算，不得凭感觉）
+
+```bash
+# 插桩前基线：记录 flashUsedBytes / ramUsedBytes / sha256 / filePath
+python scripts/armpro.py --json get /api/v1/artifacts/summary
+```
+
+工具不提供芯片总容量（`flash.*` 只有区域基址），因此按「增量法」判断。阈值：**单次插桩 Flash ≤ 2 KB、RAM ≤ 256 B；打印 ≤ 8 处、临时变量 ≤ 8 个**；超出即视为空间可能不够，须找用户确认。能拿到链接脚本容量（`LR_IROM`/RAM 区大小）时要求**余量 ≥ 预算 × 3**；拿不到就**不得自行假定容量**，须在自测报告写明「容量未知，仅按增量预算控制」并请用户确认工程仍有余量。
+
+插桩并重编译烧录后复读 `summary`：`sha256` 必须已变化（证明读到的是新产物），增量应与预算同数量级（远超预算说明插桩写多了）。
+
+### 标记约定（清理校验的唯一依据，漏标记等于埋隐患）
+
+| 类型 | 约定 |
+|---|---|
+| 打印 | 行尾 `// DBG-INJECT`；格式串以 `[DBG]` 开头并带唯一标签，如 `"[DBG] foc.step=%d\r\n"` |
+| 临时变量 | 统一前缀 `dbg_tmp_`，必须 `volatile`，且至少一处**实际写入**（否则被 `--gc-sections`/LTO 丢弃，watch 读不到或读到恒定值） |
+
+打印必须复用工程**已有**通道（RTT / 现有 `printf` 重定向），不得引入新依赖；**不得**放在 >1 kHz 的高频路径（中断、控制环、每 tick 回调），必要时加计数器降频并记入台账；不得使用阻塞模式 RTT；避免 `%f`（浮点格式化会让 Flash 占用抬高数 KB）。插桩只做「读值 → 输出/记录」，不得改控制流、不得加延时、不得改外设配置。
+
+### 强制流程（缺任一步不得报告完成）
+
+1. **建台账**（随自测报告输出）：`文件 | 行号 | 类型 | 内容 | 观测方式 | 预期观测 | 已删除`，并记录基线占用与预算合计。**没有台账不得插桩。**
+2. 插桩 → 重新编译 → 烧录（保持 `flash.verifyAfterWrite=true`）→ 用 `rtt-logs` / `watch` 观测取证。
+3. **逐项删除**（不得用注释掉代替删除）。
+4. **源码校验 0 命中**：
+
+   ```powershell
+   Select-String -Path (Get-ChildItem -Recurse -Include *.c,*.h,*.cpp,*.hpp,*.s -File) -Pattern 'DBG-INJECT|dbg_tmp_'
+   ```
+
+5. **重新编译（建议先 clean）→ 重新烧录 → 跑一遍基本功能**，再读 `artifacts/summary`：`flashUsedBytes` / `ramUsedBytes` 与 `sha256` 必须回到插桩前基线；回不去或差值无法解释即为清理不彻底。
+6. 从 watch 列表移除 `dbg_tmp_*` 临时变量，避免残留观测项。
+
+> 清理校验任一项未通过，测试报告只能写「插桩未清理」，**不得判通过**。完整规范、代码模板与台账样例见 `references/instrumentation.md`。
 
 ## 参数与数据全量接口化
 
@@ -272,6 +317,8 @@ python scripts/armpro.py diag-report
 # 监控变量快照（path/address/value/display/valid）与采样时序（hz/mcuTick）
 python scripts/armpro.py --json get /api/v1/watch/snapshot
 python scripts/armpro.py --json get /api/v1/watch/timing
+# 编译产物占用（flashUsedBytes/ramUsedBytes/sha256）：临时插桩的空间基线与回归校验依据
+python scripts/armpro.py --json get /api/v1/artifacts/summary
 ```
 
 - `set-param` / `params-import`：非法/越界/类型无法转换/只读键 → `400 INVALID_PARAM_RANGE`；`params-import` 会**自动跳过只读/派生键**（如 `probe.deviceFamily`），返回的 `imported` 为实际写入计数，通常比快照键数少。
@@ -306,7 +353,7 @@ python scripts/armpro.py --json get /api/v1/watch/timing
 | `params-schema` / `params-export` / `params-import` / `params-reset` | 参数模式、导出、导入（跳过只读键）、重置 | `--out`（export，写 UTF-8）/ `file`（import）/ `--prefix`（reset） |
 | `check-popup` | 检测 J-Link/SEGGER 原生窗口 | `--seconds` `--interval` `--pid` |
 | `confirm` | 界面弹模态框等待人工操作确认（按键/刷卡/触摸屏/断电重启/拔插/物理采样等），弹框前后读取现场寄存器/内存/变量做校验，超时自动放行 | `--kind` `--title` `--message` `--confirm-text` `--cancel-text` `--hold` `--var` `--no-watch` |
-| `get` / `post` | 任意端点逃生口 | path + JSON |
+| `get` / `post` / `delete` | 任意端点逃生口（`delete` 用于移除 watch 临时变量等） | path（+ JSON 正文，仅 post） |
 
 全局参数：`--session` `--bearer` `--timeout` `--json` `--auto-launch` `--app`。
 
@@ -332,3 +379,4 @@ python scripts/armpro.py --json get /api/v1/watch/timing
 - `scripts/armpro.exe` — 由 `armpro.py` 经 PyInstaller 打包的单文件独立可执行版（**目标机无需安装 Python**）；用法与 `python scripts/armpro.py` 完全一致，把命令里的 `python scripts/armpro.py` 换成 `scripts\armpro.exe` 即可（如 `scripts\armpro.exe wait-ready`）。
 - `references/api_reference.md` — 网关端点、请求字段、响应信封、错误码、端口与会话发现、探针状态枚举的完整参考。排查到端点级问题时查阅。
 - `references/self_test_report_template.md` — 测试前/测试后自测报告模板（测试前须填完并等待用户确认；测试后按软件分析角度输出）。
+- `references/instrumentation.md` — 临时插桩（注入打印 / 临时全局变量）的完整规范：空间检查与预算、命名标记约定、插桩台账模板、强制清理与校验清单、禁止事项。
