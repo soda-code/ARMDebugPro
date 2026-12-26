@@ -86,6 +86,10 @@ public sealed partial class KestrelGatewayHost : IAsyncDisposable
     private long _snapCount;
     private long _lastCoalescedBatchCount;
     private long _lastRawVariableCount;
+    // 审计与 RTT 日志必须封顶：两者都是「只增不减」的队列，长时间运行或自动化测试高频调用时
+    // 会让进程内存单调上升。限制条数后内存占用与运行时长解耦。
+    private const int MaxAuditLogs = 500;
+    private const int MaxRttLogs = 5000;
     private readonly ConcurrentQueue<object> _auditLogs = new();
     private readonly ConcurrentQueue<RttLogEntry> _rttLogs = new();
     private readonly SerialTerminalService _serial = new();
@@ -131,7 +135,21 @@ public sealed partial class KestrelGatewayHost : IAsyncDisposable
 private void SeedInitialWatchAndRtt()
     {
         // 监控列表与 RTT 日志一律来自真实目标：启动时不再注入任何演示变量/日志
-        _auditLogs.Enqueue(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "System", level = "INFO", message = "Kestrel local gateway starting." });
+        AddAuditLog(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "System", level = "INFO", message = "Kestrel local gateway starting." });
+    }
+
+    /// <summary>审计日志入队并按上限裁剪，只保留最新 MaxAuditLogs 条。</summary>
+    private void AddAuditLog(object entry)
+    {
+        _auditLogs.Enqueue(entry);
+        while (_auditLogs.Count > MaxAuditLogs) _auditLogs.TryDequeue(out _);
+    }
+
+    /// <summary>RTT 日志入队并按上限裁剪，只保留最新 MaxRttLogs 条。</summary>
+    private void AddRttLog(RttLogEntry entry)
+    {
+        _rttLogs.Enqueue(entry);
+        while (_rttLogs.Count > MaxRttLogs) _rttLogs.TryDequeue(out _);
     }
 
     private bool IsLocalUi(HttpContext ctx) =>

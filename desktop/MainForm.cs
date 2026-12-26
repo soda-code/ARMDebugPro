@@ -322,6 +322,9 @@ internal sealed class MainForm : Form
                     "--disable-domain-reliability " +
                     "--disable-extensions " +
                     "--disable-gpu " +
+                    // --disable-gpu 只是关掉硬件加速，Chromium 仍会单起 gpu 进程做软件光栅（实测 40MB+）。
+                    // 合并进 browser 进程后少一个进程，常驻明显下降。
+                    "--in-process-gpu " +
                     "--disable-background-timer-throttling " +
                     "--disable-renderer-backgrounding " +
                     "--disable-backgrounding-occluded-windows " +
@@ -340,6 +343,9 @@ internal sealed class MainForm : Form
 
             await _webView.EnsureCoreWebView2Async(env);
             StartupTrace.Mark("webview2-core-ready");
+            // 让 Chromium 进入低内存模式：主动收缩渲染缓存与 JS 堆上限，
+            // 本地静态页面不需要为浏览体验保留预读缓存。
+            _webView.CoreWebView2.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             // 关闭 Chromium 自动填充，避免历史输入（如变量名）被回填进调试工具的搜索框

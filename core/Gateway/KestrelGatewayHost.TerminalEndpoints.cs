@@ -57,7 +57,7 @@ public sealed partial class KestrelGatewayHost
         {
             var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
             string text = body.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
-            _rttLogs.Enqueue(new RttLogEntry(_rttSeq++, DateTime.Now.ToString("HH:mm:ss.fff"), 0, "INFO", $">> {text}"));
+            AddRttLog(new RttLogEntry(_rttSeq++, DateTime.Now.ToString("HH:mm:ss.fff"), 0, "INFO", $">> {text}"));
             return Ok(new { sent = true, text });
         });
 

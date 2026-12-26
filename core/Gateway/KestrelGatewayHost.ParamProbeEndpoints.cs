@@ -39,7 +39,7 @@ public sealed partial class KestrelGatewayHost
             var dict = updEl.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value);
             var (ok, err, msg, applied) = _params.Patch(dict, dryRun, IsLocalUi(ctx));
             if (!ok) return Fail(err == ErrorCodes.SecurityModeRestricted ? 403 : 400, err!, msg!);
-            _auditLogs.Enqueue(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = IsLocalUi(ctx) ? "UI" : "API", level = "INFO", message = $"PATCH params ({applied.Count} keys)" });
+            AddAuditLog(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = IsLocalUi(ctx) ? "UI" : "API", level = "INFO", message = $"PATCH params ({applied.Count} keys)" });
             return Ok(new { applied, dryRun });
         });
 
@@ -94,6 +94,34 @@ public sealed partial class KestrelGatewayHost
             flashProgressPct = _flash.ProgressPct,
             artifact = _artifacts.GetSummary(0)
         }));
+
+        // GET /system/memory —— 内存构成诊断：把「占用高」拆成工作集 / 私有提交 / 托管堆 / 原生部分，
+        // 避免只盯任务管理器一个数字而误判优化方向。仅在被查询时采集，无常驻开销。
+        app.MapGet("/api/v1/system/memory", () =>
+        {
+            var proc = System.Diagnostics.Process.GetCurrentProcess();
+            var gi = GC.GetGCMemoryInfo();
+            long ws = proc.WorkingSet64;
+            long priv = proc.PrivateMemorySize64;
+            long heap = GC.GetTotalMemory(false);
+            return Ok(new
+            {
+                workingSetMB = Math.Round(ws / 1048576.0, 1),
+                privateMB = Math.Round(priv / 1048576.0, 1),
+                managedHeapMB = Math.Round(heap / 1048576.0, 1),
+                gcCommittedMB = Math.Round(gi.TotalCommittedBytes / 1048576.0, 1),
+                gcFragmentedMB = Math.Round(gi.FragmentedBytes / 1048576.0, 1),
+                // 私有提交里扣掉托管堆，剩下的就是 native（J-Link DLL、WebView2、WinForms/GDI）
+                nativeMB = Math.Round((priv - heap) / 1048576.0, 1),
+                gen0Collections = GC.CollectionCount(0),
+                gen1Collections = GC.CollectionCount(1),
+                gen2Collections = GC.CollectionCount(2),
+                pauseTimePct = Math.Round(gi.PauseTimePercentage, 2),
+                gcLatencyMode = System.Runtime.GCSettings.LatencyMode.ToString(),
+                threads = proc.Threads.Count,
+                handles = proc.HandleCount
+            });
+        });
 
         app.MapPost("/api/v1/probe/connect", async (HttpContext ctx) =>
         {

@@ -44,7 +44,7 @@ public sealed partial class KestrelGatewayHost
 
     /// <summary>供桌面宿主写入一条审计日志（如确认框已送达界面）。</summary>
     public void LogAudit(string source, string level, string message) =>
-        _auditLogs.Enqueue(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source, level, message });
+        AddAuditLog(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source, level, message });
 
     /// <summary>一次确认框最多附带的变量数，避免弹框渲染与读取开销过大。</summary>
     private const int MaxConfirmVariables = 16;
@@ -176,7 +176,7 @@ public sealed partial class KestrelGatewayHost
             var varNote = analysis.Count == 0 ? "" : $"，变量 {matchedCount}/{analysis.Count} 符合预期";
             if (confirmer is null)
             {
-                _auditLogs.Enqueue(new
+                AddAuditLog(new
                 {
                     ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "API", level = "INFO",
                     message = $"人工确认(无界面自动放行): {title}{varNote}"
@@ -184,7 +184,7 @@ public sealed partial class KestrelGatewayHost
             }
             else
             {
-                _auditLogs.Enqueue(new
+                AddAuditLog(new
                 {
                     ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "UI", level = "INFO",
                     message = $"人工确认[{kind}] {(result.Confirmed ? "通过" : "取消")}{(result.TimedOut ? "(超时自动放行)" : "")}: {title}{varNote}"

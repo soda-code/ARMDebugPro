@@ -118,7 +118,7 @@ public sealed partial class KestrelGatewayHost
         }
 
         WriteSessionFile(_boundPort);
-        _auditLogs.Enqueue(new
+        AddAuditLog(new
         {
             ts = DateTime.Now.ToString("HH:mm:ss.fff"),
             source = "System",
@@ -159,7 +159,7 @@ public sealed partial class KestrelGatewayHost
                 ? _artifacts.LoadArtifact(elf, 0, null, map)
                 : _artifacts.LoadArtifact(map!, 0);
 
-            _auditLogs.Enqueue(new
+            AddAuditLog(new
             {
                 ts = DateTime.Now.ToString("HH:mm:ss.fff"),
                 source = "System",
@@ -171,7 +171,7 @@ public sealed partial class KestrelGatewayHost
         }
         catch (Exception ex)
         {
-            _auditLogs.Enqueue(new
+            AddAuditLog(new
             {
                 ts = DateTime.Now.ToString("HH:mm:ss.fff"),
                 source = "System",
