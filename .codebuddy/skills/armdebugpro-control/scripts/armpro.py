@@ -96,11 +96,23 @@ def pid_alive(pid):
 # --------------------------------------------------------------------------- #
 # 软件（ARMDebugPro.exe）定位 / 启动 —— 调用 skill 的前提是软件必须已打开
 # --------------------------------------------------------------------------- #
+def _script_base_dir():
+    """返回本 CLI 实际所在的目录（scripts 的绝对路径）。
+
+    PyInstaller 单文件模式下 `__file__` 指向 %TEMP%\\_MEIxxxx 的解压副本，
+    用它做相对定位会找不到随 skill 分发的文件，必须改用 `sys.executable`。
+    """
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def resolve_app_exe(explicit=None):
     """定位 ARMDebugPro.exe（用于 open-app / --auto-launch）。
 
-    查找顺序：显式 --app → 环境变量 ARMDEBUG_APP → 从脚本目录向上回溯仓库根的
-    dist/ARMDebugPro.exe → 当前目录 dist/ARMDebugPro.exe。
+    查找顺序：显式 --app → 环境变量 ARMDEBUG_APP → skill 自带的
+    bin/ARMDebugPro.exe（相对本 CLI 所在目录，供 skill 脱离仓库独立运行）
+    → 从脚本目录向上回溯仓库根的 dist/ARMDebugPro.exe → 当前目录 dist/ARMDebugPro.exe。
     显式指定时即使不存在也原样返回，便于给出准确报错。
     """
     if explicit:
@@ -109,7 +121,11 @@ def resolve_app_exe(explicit=None):
     env = os.environ.get("ARMDEBUG_APP")
     if env:
         candidates.append(env)
-    root = os.path.dirname(os.path.abspath(__file__))
+    here = _script_base_dir()
+    # skill 自带的发布件：<skill>/bin/ARMDebugPro.exe（scripts 的上一级）。
+    # 与 skill 一起分发后，脱离 E:\ARMDebugPro 仓库也能直接启动软件。
+    candidates.append(os.path.join(os.path.dirname(here), "bin", "ARMDebugPro.exe"))
+    root = here
     for _ in range(6):
         candidates.append(os.path.join(root, "dist", "ARMDebugPro.exe"))
         root = os.path.dirname(root)
@@ -162,8 +178,8 @@ def cmd_open_app(args):
     """启动/确认 ARMDebugPro 软件已在运行。软件必须先打开，网关才可用。"""
     exe = resolve_app_exe(args.app)
     if not exe or not os.path.isfile(exe):
-        print("未找到 ARMDebugPro 可执行文件（默认查找 dist/ARMDebugPro.exe）。请用 --app 指定路径。",
-              file=sys.stderr)
+        print("未找到 ARMDebugPro 可执行文件（默认查找 skill 自带 bin/ARMDebugPro.exe，"
+              "其次仓库 dist/ARMDebugPro.exe）。请用 --app 指定路径。", file=sys.stderr)
         sys.exit(3)
     if args.pid and pid_alive(args.pid) is not False:
         print("ARMDebugPro 已在运行（pid=%s），无需重复启动。" % args.pid)
@@ -394,7 +410,8 @@ def build_parser():
     p.add_argument("--json", action="store_true", help="输出原始 JSON 信封")
     p.add_argument("--auto-launch", action="store_true",
                    help="软件未打开时自动启动 ARMDebugPro（默认不自动启动，直接报错提示先打开软件）")
-    p.add_argument("--app", default=None, help="ARMDebugPro.exe 路径（默认自动查找 dist/ARMDebugPro.exe）")
+    p.add_argument("--app", default=None,
+                   help="ARMDebugPro.exe 路径（默认查找 skill 自带 bin/ARMDebugPro.exe，其次 dist/ARMDebugPro.exe）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("open-app", help="启动 ARMDebugPro 软件（调用 skill 前必须先打开软件）")
@@ -525,18 +542,24 @@ def build_parser():
     sp.add_argument("--interval", type=float, default=200.0, help="轮询间隔毫秒")
     sp.add_argument("--pid", type=int, default=None)
 
-    sp = sub.add_parser("confirm", help="POST /api/v1/ui/confirm-human-action：界面弹框等待人工操作确认")
+    sp = sub.add_parser("confirm", help="POST /api/v1/ui/confirm-human-action：人工确认 / 自动确认")
     sp.add_argument("--kind", default="custom", choices=("custom", "button", "card", "touch", "restart"))
     sp.add_argument("--title", default=None)
     sp.add_argument("--message", default="", help="提示给操作人员的说明文本")
     sp.add_argument("--confirm-text", default=None)
     sp.add_argument("--cancel-text", default=None)
-    sp.add_argument("--hold", type=float, default=60.0, help="等待人工确认秒数（超时自动放行，默认 60）")
+    sp.add_argument("--hold", type=float, default=60.0,
+                    help="等待秒数（人工模式=超时自动放行；--auto 模式=轮询上限，默认 60）")
     sp.add_argument("--var", action="append", default=None,
-                    help="弹框附带的现场变量（可重复）：NAME[=期望] 或 @ADDR[:TYPE][=期望]，"
-                         "运算符 = != >= <= > < ~(包含)；弹框前读取、确认后再读并校验期望")
+                    help="现场变量（可重复）：NAME[=期望] 或 @ADDR[:TYPE][=期望]，"
+                         "运算符 = != >= <= > < ~(包含)。--auto 时至少需要一个带期望值的变量")
     sp.add_argument("--no-watch", action="store_true",
                     help="不附带默认的监控变量快照（默认未指定 --var 时把当前 watch 变量带入弹框）")
+    sp.add_argument("--auto", action="store_true",
+                    help="自动确认：弹框不显示「确定」，由网关轮询这些变量/内存/寄存器，"
+                         "期望值全部满足即自动放行（无需人工点击）")
+    sp.add_argument("--poll-ms", type=int, default=200,
+                    help="自动确认的轮询间隔毫秒（默认 200，范围 50-5000）")
 
     return p
 
@@ -791,15 +814,32 @@ def main():
             body["variables"] = list(args.var)
         elif args.no_watch:
             body["includeWatch"] = False
-        # 该请求会阻塞到人工点按或超时，客户端超时须覆盖 hold + 缓冲
+        if args.auto:
+            body["autoConfirm"] = True
+            body["pollIntervalMs"] = max(50, min(5000, int(args.poll_ms)))
+            # 自动确认的判定依据是期望值；本地先拦一次，避免白等满 --hold
+            has_expect = any(
+                op in str(spec)
+                for spec in (args.var or [])
+                for op in ("!=", ">=", "<=", "==", "=", ">", "<", "~"))
+            if not has_expect:
+                print("--auto 需要至少一个带期望值的 --var（如 --var g_flag=1 或 "
+                      "--var @0x20000000:u32=0xA5A5）。", file=sys.stderr)
+                sys.exit(2)
+        # 该请求会阻塞到判定结束或超时，客户端超时须覆盖 hold + 缓冲
         cli.timeout = max(cli.timeout, args.hold + 5.0)
         env = cli.call("POST", "/api/v1/ui/confirm-human-action", body)
         if args.json:
             emit(env, True)
         elif env.get("ok"):
             data = env.get("data") or {}
-            verdict = "已确认" if data.get("confirmed") else "已取消(中止)"
-            extra = "（超时自动放行）" if data.get("timedOut") else ""
+            if args.auto:
+                verdict = "自动确认通过" if data.get("confirmed") else (
+                    "自动确认超时（期望值未满足）" if data.get("timedOut") else "自动确认已取消")
+                extra = ""
+            else:
+                verdict = "已确认" if data.get("confirmed") else "已取消(中止)"
+                extra = "（超时自动放行）" if data.get("timedOut") else ""
             print("人工确认结果: %s%s" % (verdict, extra))
             vars_ = data.get("variables") or []
             ops = {"ne": "!=", "gt": ">", "lt": "<", "ge": ">=", "le": "<=", "contains": "包含"}

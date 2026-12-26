@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using ArmDebugPro.Core.Models;
@@ -15,7 +16,22 @@ public sealed record HumanActionConfirmRequest(
     string? ConfirmText,
     string? CancelText,
     int TimeoutMs,
-    IReadOnlyList<HumanActionVariableSnapshot>? Variables = null);
+    IReadOnlyList<HumanActionVariableSnapshot>? Variables = null,
+    bool AutoConfirm = false,
+    int PollIntervalMs = 200);
+
+/// <summary>
+/// 自动确认模式下推送给界面的事件（不需要人工点击）：
+/// <c>show</c> 弹出提示框、<c>progress</c> 刷新实测值与匹配状态、<c>close</c> 关闭提示框。
+/// </summary>
+public sealed record HumanActionAutoEvent(
+    string Phase,
+    string Id,
+    HumanActionConfirmRequest Request,
+    IReadOnlyList<HumanActionVariableSnapshot> Variables,
+    bool AllMatched,
+    int ElapsedMs,
+    string? Reason);
 
 /// <summary>确认框附带变量在弹框时刻的真实读取结果（地址来自符号表 / 监控列表 / 显式地址）。</summary>
 public sealed record HumanActionVariableSnapshot(
@@ -41,6 +57,27 @@ public sealed partial class KestrelGatewayHost
     /// headless 或无界面时为 null，此时端点直接放行（无人可确认）。
     /// </summary>
     public Func<HumanActionConfirmRequest, Task<HumanActionConfirmResult>>? HumanActionConfirmer { get; set; }
+
+    /// <summary>
+    /// 自动确认模式的界面通知（不等待点击）。为 null 时（headless）端点仍按变量自动判定，
+    /// 只是没有可视提示，因此自动化脚本在无界面环境下同样可用。
+    /// </summary>
+    public Action<HumanActionAutoEvent>? HumanActionAutoUi { get; set; }
+
+    /// <summary>正在进行的自动确认会话 id。</summary>
+    private readonly ConcurrentDictionary<string, byte> _autoConfirmActive = new();
+
+    /// <summary>已被人工中止的自动确认会话 id（轮询循环每轮检查一次）。</summary>
+    private readonly ConcurrentDictionary<string, byte> _autoConfirmCancelled = new();
+
+    /// <summary>
+    /// 中止一个进行中的自动确认（由界面「取消」按钮或 API 触发）。
+    /// 只有会话确实在跑才返回 true，避免对不存在的 id 报告成功、也不留下永不清理的标记。
+    /// </summary>
+    public bool CancelAutoConfirm(string id) =>
+        !string.IsNullOrWhiteSpace(id)
+        && _autoConfirmActive.ContainsKey(id)
+        && _autoConfirmCancelled.TryAdd(id, 0);
 
     /// <summary>供桌面宿主写入一条审计日志（如确认框已送达界面）。</summary>
     public void LogAudit(string source, string level, string message) =>
@@ -97,30 +134,98 @@ public sealed partial class KestrelGatewayHost
             if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("timeoutMs", out var to) && to.TryGetInt32(out var tv))
                 timeoutMs = Math.Clamp(tv, 1000, 600000);
 
+            bool autoConfirm = body.ValueKind == JsonValueKind.Object
+                && body.TryGetProperty("autoConfirm", out var ac)
+                && ac.ValueKind == JsonValueKind.True;
+            int pollIntervalMs = 200;
+            if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("pollIntervalMs", out var pi) && pi.TryGetInt32(out var piv))
+                pollIntervalMs = Math.Clamp(piv, 50, 5000);
+
             // 弹框前：解析变量规格并从目标读取真实值
             var specs = ParseConfirmVariables(body);
             var before = specs.Select(ResolveAndReadVariable).ToList();
 
             var req = new HumanActionConfirmRequest(kind, title, message, confirmText, cancelText, timeoutMs,
-                before.Select(ToSnapshot).ToList());
+                before.Select(ToSnapshot).ToList(), autoConfirm, pollIntervalMs);
 
-            var confirmer = HumanActionConfirmer;
             HumanActionConfirmResult result;
-            if (confirmer is null)
+            List<VariableRead> after;
+
+            if (autoConfirm)
             {
-                result = new HumanActionConfirmResult(true, false, "no-ui");
+                // 自动确认：不再等人工点「确定」，改为轮询变量/内存/寄存器，期望值全部满足即放行。
+                // 没有任何期望值就没有判定依据，直接拒绝，避免退化成「等满超时」的空转。
+                if (!specs.Any(s => s.Expect is not null))
+                    return Fail(400, ErrorCodes.InvalidParamRange,
+                        "autoConfirm 需要至少一个带期望值的变量（如 --var g_flag=1 或 --var @0x20000000:u32=0xA5A5）。");
+
+                // 允许调用方自带 id，便于脚本侧或运维直接 confirm-cancel 中止
+                var requestedId = GetStr(body, "id");
+                var autoId = string.IsNullOrWhiteSpace(requestedId)
+                    ? "auto-" + Guid.NewGuid().ToString("N")
+                    : requestedId;
+                var ui = HumanActionAutoUi;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                bool matched = false, cancelled = false;
+                after = before;
+
+                // 先登记再通知界面：界面/脚本一拿到 id 就取消也能命中
+                _autoConfirmActive[autoId] = 0;
+                ui?.Invoke(new HumanActionAutoEvent("show", autoId, req,
+                    before.Select(ToSnapshot).ToList(), false, 0, null));
+
+                try
+                {
+                    while (true)
+                    {
+                        after = specs.Select(ResolveAndReadVariable).ToList();
+                        matched = AllExpectMatched(specs, after);
+                        int elapsed = (int)sw.ElapsedMilliseconds;
+
+                        // 每轮都把实测值推给界面，避免「弹出后一直显示旧值」的错觉
+                        ui?.Invoke(new HumanActionAutoEvent("progress", autoId, req,
+                            after.Select(ToSnapshot).ToList(), matched, elapsed, null));
+
+                        if (matched) break;
+                        if (_autoConfirmCancelled.TryRemove(autoId, out _)) { cancelled = true; break; }
+                        if (elapsed >= timeoutMs) break;
+                        await Task.Delay(pollIntervalMs);
+                    }
+                }
+                finally
+                {
+                    _autoConfirmActive.TryRemove(autoId, out _);
+                    _autoConfirmCancelled.TryRemove(autoId, out _);
+                }
+
+                result = matched
+                    ? new HumanActionConfirmResult(true, false, "auto-confirmed")
+                    : cancelled
+                        ? new HumanActionConfirmResult(false, false, "auto-cancelled")
+                        : new HumanActionConfirmResult(false, true, "auto-timeout");
+
+                ui?.Invoke(new HumanActionAutoEvent("close", autoId, req,
+                    after.Select(ToSnapshot).ToList(), matched, (int)sw.ElapsedMilliseconds, result.Reason));
             }
             else
             {
-                try { result = await confirmer(req); }
-                catch (Exception ex)
+                var confirmer = HumanActionConfirmer;
+                if (confirmer is null)
                 {
-                    return Fail(500, ErrorCodes.ConfirmFailed, "人工确认界面异常：" + ex.Message);
+                    result = new HumanActionConfirmResult(true, false, "no-ui");
                 }
-            }
+                else
+                {
+                    try { result = await confirmer(req); }
+                    catch (Exception ex)
+                    {
+                        return Fail(500, ErrorCodes.ConfirmFailed, "人工确认界面异常：" + ex.Message);
+                    }
+                }
 
-            // 人工操作完成后再次读取真实变量，做前后对比与期望校验
-            var after = specs.Select(ResolveAndReadVariable).ToList();
+                // 人工操作完成后再次读取真实变量，做前后对比与期望校验
+                after = specs.Select(ResolveAndReadVariable).ToList();
+            }
             var analysis = new List<object>(specs.Count);
             bool allMatched = true;
             int matchedCount = 0, changedCount = 0;
@@ -174,7 +279,17 @@ public sealed partial class KestrelGatewayHost
             }
 
             var varNote = analysis.Count == 0 ? "" : $"，变量 {matchedCount}/{analysis.Count} 符合预期";
-            if (confirmer is null)
+            if (autoConfirm)
+            {
+                AddAuditLog(new
+                {
+                    ts = DateTime.Now.ToString("HH:mm:ss.fff"),
+                    source = "UI",
+                    level = result.Confirmed ? "INFO" : "WARN",
+                    message = $"自动确认{(result.Confirmed ? "通过" : result.TimedOut ? "超时未满足" : "已取消")}: {title}{varNote}"
+                });
+            }
+            else if (HumanActionConfirmer is null)
             {
                 AddAuditLog(new
                 {
@@ -201,6 +316,29 @@ public sealed partial class KestrelGatewayHost
                 changedCount,
                 variables = analysis
             });
+        });
+
+        // 人工中止进行中的自动确认（界面点「取消」，或脚本主动取消）
+        app.MapPost("/api/v1/ui/confirm-cancel", async (HttpContext ctx) =>
+        {
+            string? id = ctx.Request.Query["id"];
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                var raw = await new StreamReader(ctx.Request.Body).ReadToEndAsync();
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(raw);
+                        id = GetStr(doc.RootElement, "id");
+                    }
+                    catch { return Fail(400, ErrorCodes.InvalidParamRange, "Invalid JSON body."); }
+                }
+            }
+            if (string.IsNullOrWhiteSpace(id))
+                return Fail(400, ErrorCodes.InvalidParamRange, "缺少要中止的自动确认 id。");
+
+            return Ok(new { id, cancelled = CancelAutoConfirm(id) });
         });
     }
 
@@ -408,6 +546,20 @@ public sealed partial class KestrelGatewayHost
     private static HumanActionVariableSnapshot ToSnapshot(VariableRead r) =>
         new(r.Name, r.Address, r.Type, r.Spec.Expect, r.Spec.Compare, r.Display, r.Value,
             r.Valid, r.Status, r.Error, r.Spec.Source);
+
+    /// <summary>判定所有「带期望值」的变量是否都已满足——这就是自动确认的放行条件。</summary>
+    private static bool AllExpectMatched(List<VariableSpec> specs, List<VariableRead> reads)
+    {
+        for (int i = 0; i < specs.Count; i++)
+        {
+            var spec = specs[i];
+            if (spec.Expect is null) continue;
+            var r = reads[i];
+            if (!r.Valid) return false;
+            if (!CompareVariableValue(spec.Expect, spec.Compare, r.Value, r.Display)) return false;
+        }
+        return true;
+    }
 
     private static bool CompareVariableValue(string expect, string compare, double? value, string display)
     {

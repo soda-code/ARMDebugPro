@@ -36,7 +36,7 @@ ARMDebugPro 启动后会在本机回环地址开一个 Kestrel HTTP 网关，并
 # 方式一：手动打开软件后，确认网关就绪
 python scripts/armpro.py wait-ready || exit 3
 
-# 方式二：脚本一键启动软件（默认查找 dist/ARMDebugPro.exe，可用 --app 指定）
+# 方式二：脚本一键启动软件（优先本 skill 自带的 bin/ARMDebugPro.exe，其次仓库 dist/；可用 --app 指定）
 python scripts/armpro.py open-app            # 有 GUI
 python scripts/armpro.py open-app --headless # 无 GUI（网关托管内嵌前端）
 
@@ -132,6 +132,10 @@ python scripts/armpro.py run
 
 **在跑任何测试用例之前，必须先输出一份「测试前自测报告」，并显式等待用户确认；未获用户确认不得开始测试。** 报告是给用户做决策用的，缺任一必填项即视为前置未完成。模板见 `references/self_test_report_template.md`。
 
+**报告落盘位置（强制）**：写到被测工程根目录的 `软件测试/` 文件夹，命名为 `01-测试前自测报告-<主题>.md`，不要只在对话里输出，也不要散落到 `docs/`。
+配套的截图、寄存器/内存/变量读数等服务端证据统一放 `软件测试/证据/`，文件名带用例编号（如 `TC-07-自动确认弹框.png`），便于报告内引用与长期追溯。
+用户另行指定目录时以用户指定为准。
+
 报告必须包含：
 
 1. **测试目标与范围**：验证什么，以及明确「不测什么」。
@@ -207,6 +211,9 @@ python scripts/armpro.py diag-report
 
 **全部用例跑完（或中止）后，必须输出一份自测报告；结论只能基于「读基线 → 操作 → 复读比对」的实际证据。** 报告面向软件分析，回答「哪些能力真的可用、坏在哪、怎么修」。模板见 `references/self_test_report_template.md`。
 
+**落盘位置与测试前报告同一目录**：`软件测试/02-测试后自测报告-<主题>.md`。与 `01-…` 成对出现，便于按时间线对照「承诺的用例」与「实际结果」。
+阻塞项必须在报告中显式标注，且**不得**因为「另一份报告已写通过」而略过；同一功能重复测试时，按 `03-`、`04-` 递增编号，不覆盖历史结论。
+
 报告必须包含：
 
 1. **总结论**：通过 / 部分通过 / 不通过 / 阻塞（含通过率），一句话点明最严重问题。
@@ -221,13 +228,21 @@ python scripts/armpro.py diag-report
 
 ## 人工操作确认与物理采样（人工介入检查点）
 
-测试流程或排障复现中，遇到「按键 / 刷卡 / 触摸屏 / 断电重启 / 拔插线缆 / 外部信号激励」等必须由人动手的**物理采样 / 人工激励**检查点时，用 `confirm` 让桌面程序在 WebView2 界面弹一个模态框，请求会**阻塞**到人工点「确定/取消」；弹框会顺势完成"弹框前读现场 → 人工操作 → 弹框后复读比对"，可作为判定依据：
+测试流程或排障复现中，遇到「按键 / 刷卡 / 触摸屏 / 断电重启 / 拔插线缆 / 外部信号激励」等必须由人动手的**物理采样 / 人工激励**检查点时，用 `confirm` 在 WebView2 界面弹提示框。两种模式：
+
+- **人工模式（默认）**：弹框显示「确定/取消」，请求阻塞到人工点按；弹框会完成"弹框前读现场 → 人工操作 → 弹框后复读比对"。
+- **自动模式（`--auto`）**：弹框**不显示「确定」按钮**，由网关按 `--var` 给出的期望值轮询变量/内存/寄存器，全部满足即自动放行；界面每轮刷新实测值，只保留「取消」供人工中止。适合无人值守的自动化流程。
 
 ```bash
 # 弹框让操作员按下按键；最多等 30 秒，超时自动放行
 python scripts/armpro.py confirm --kind button --title "请按下 KEY1" --message "按下后点确定" --hold 30
 # 触摸屏检查点
 python scripts/armpro.py confirm --kind touch --title "请触摸屏幕左上角" --hold 45
+
+# 自动确认：不点确定，等 g_flag 变成 1 后自动放行（最长 20 秒）
+python scripts/armpro.py confirm --auto --title "请按下 KEY1" --hold 20 --var "g_flag=1"
+# 多条件 + 显式地址：全部满足才放行
+python scripts/armpro.py confirm --auto --hold 15 --var "@0x24000000:u32=0xA5A5" --var "g_cnt>=5" --no-watch
 ```
 
 - `--kind`：`custom`(默认) / `button` / `card` / `touch` / `restart`，决定默认标题。
@@ -239,9 +254,10 @@ python scripts/armpro.py confirm --kind touch --title "请触摸屏幕左上角"
   python scripts/armpro.py confirm --kind touch --var "@0x24000000:u32" --var "g_cnt>=5" --no-watch
   ```
   规格写法：`NAME[=期望]` / `@ADDR[:TYPE][=期望]`，运算符支持 `=` `!=` `>=` `<=` `>` `<` `~`(包含)；期望可为数值（支持 `0x` 十六进制）或显示文本。
-- 语义：**超时自动放行**（继续后续流程），只有操作员显式点「取消」才中止——此时退出码 `1`。
-- `--hold` 为等待秒数（默认 60），会被换算成端点的 `timeoutMs`；客户端超时自动放宽到 `hold+5s`。
-- 无界面（`--headless`）或未注入确认器时，端点直接放行，返回 `reason="no-ui"`。
+- 语义：人工模式下**超时自动放行**（继续后续流程），只有操作员显式点「取消」才中止（退出码 `1`）；`--auto` 模式下超时表示**期望值未满足**，返回 `timedOut=true`、退出码 `1`，不会被误判成通过。
+- `--hold` 为等待秒数（默认 60），会被换算成端点的 `timeoutMs`；客户端超时自动放宽到 `hold+5s`。`--auto` 时它是轮询上限。
+- 无界面（`--headless`）或未注入确认器时：人工模式直接放行（`reason="no-ui"`）；`--auto` 模式**仍会按期望值轮询判定**，只是没有可视化提示，因此自动化脚本在 headless 下同样可用。
+- `--auto` 要求至少一个带期望值的 `--var`，否则以退出码 `2` 直接拒绝（没有判定依据就无法自动确认）；轮询间隔用 `--poll-ms`（默认 200ms，范围 50-5000）。
 - 每个变量结果状态：`OK` / `MISMATCH` / `READ_FAILED` / `UNRESOLVED`；CLI 逐项打印 `before -> after [状态]` 并汇总 `变量校验: matched/total`，`--json` 可读 `allMatched`、`matchedCount`、`changedCount`、`variables[]`。
 - **扩展寄存器/内存前后比对**：`confirm` 只对变量做弹框前后校验；若还需对寄存器/内存取证，可在 `confirm` 前后各跑一次 `reg-read` / `mem-read` 记录基线并复读比对差值，与弹框结果一并作为判定依据（读内核寄存器前仍须 `halt`）。
 
@@ -331,7 +347,7 @@ python scripts/armpro.py --json get /api/v1/artifacts/summary
 
 | 子命令 | 作用 | 关键参数 |
 |---|---|---|
-| `open-app` | **启动 ARMDebugPro 软件**（调用 skill 前必须先打开软件；默认查找 `dist/ARMDebugPro.exe`） | `--headless` `--pid` |
+| `open-app` | **启动 ARMDebugPro 软件**（调用 skill 前必须先打开软件；优先 skill 自带 `bin/ARMDebugPro.exe`，其次仓库 `dist/ARMDebugPro.exe`） | `--headless` `--pid` `--app` |
 | `wait-ready` | 轮询直到网关就绪 | `--timeout` `--interval` |
 | `preflight` | **前置门禁**：确认已连真实目标 + 型号正确，未通过则退出码非 0、禁止继续 | `--expect-device` `--verify-idcode` `--require-halted` |
 | `status` | 系统/探针状态 | — |
@@ -352,7 +368,7 @@ python scripts/armpro.py --json get /api/v1/artifacts/summary
 | `params` / `set-param` | 读/改参数 | `--prefix` `--keys` / `--dry-run` |
 | `params-schema` / `params-export` / `params-import` / `params-reset` | 参数模式、导出、导入（跳过只读键）、重置 | `--out`（export，写 UTF-8）/ `file`（import）/ `--prefix`（reset） |
 | `check-popup` | 检测 J-Link/SEGGER 原生窗口 | `--seconds` `--interval` `--pid` |
-| `confirm` | 界面弹模态框等待人工操作确认（按键/刷卡/触摸屏/断电重启/拔插/物理采样等），弹框前后读取现场寄存器/内存/变量做校验，超时自动放行 | `--kind` `--title` `--message` `--confirm-text` `--cancel-text` `--hold` `--var` `--no-watch` |
+| `confirm` | 界面弹提示框（按键/刷卡/触摸屏/断电重启/拔插/物理采样等）：默认人工点「确定」并做前后对比；`--auto` 则不显示确定按钮，由网关轮询变量/内存/寄存器，期望值全部满足即自动放行 | `--kind` `--title` `--message` `--confirm-text` `--cancel-text` `--hold` `--var` `--no-watch` `--auto` `--poll-ms` |
 | `get` / `post` / `delete` | 任意端点逃生口（`delete` 用于移除 watch 临时变量等） | path（+ JSON 正文，仅 post） |
 
 全局参数：`--session` `--bearer` `--timeout` `--json` `--auto-launch` `--app`。
@@ -377,6 +393,7 @@ python scripts/armpro.py --json get /api/v1/artifacts/summary
 
 - `scripts/armpro.py` — 唯一交付脚本，纯标准库 CLI，覆盖上表全部子命令。可直接运行，也可读入按需修改。
 - `scripts/armpro.exe` — 由 `armpro.py` 经 PyInstaller 打包的单文件独立可执行版（**目标机无需安装 Python**）；用法与 `python scripts/armpro.py` 完全一致，把命令里的 `python scripts/armpro.py` 换成 `scripts\armpro.exe` 即可（如 `scripts\armpro.exe wait-ready`）。
+- `bin/ARMDebugPro.exe` — 随 skill 分发的 ARMDebugPro 发布版（单文件自包含）。`open-app` 与 `--auto-launch` **优先使用它**，因此本 skill 脱离 `E:\ARMDebugPro` 仓库也能直接拉起软件；该目录由 `.gitignore` 排除，不随仓库同步。
 - `references/api_reference.md` — 网关端点、请求字段、响应信封、错误码、端口与会话发现、探针状态枚举的完整参考。排查到端点级问题时查阅。
 - `references/self_test_report_template.md` — 测试前/测试后自测报告模板（测试前须填完并等待用户确认；测试后按软件分析角度输出）。
 - `references/instrumentation.md` — 临时插桩（注入打印 / 临时全局变量）的完整规范：空间检查与预算、命名标记约定、插桩台账模板、强制清理与校验清单、禁止事项。

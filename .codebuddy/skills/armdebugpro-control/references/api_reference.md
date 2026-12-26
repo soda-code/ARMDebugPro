@@ -166,13 +166,16 @@
 
 | 方法 | 路径 | 正文 |
 |---|---|---|
-| POST | `/api/v1/ui/confirm-human-action` | `{ "kind": "custom"\|"button"\|"card"\|"touch"\|"restart", "title": str?, "message": str?, "confirmText": str?, "cancelText": str?, "timeoutMs": int?, "includeWatch": bool?, "variables": [ str \| { name?, address?, type?, size?, expect?, compare? } ] }` |
+| POST | `/api/v1/ui/confirm-human-action` | `{ "kind": "custom"\|"button"\|"card"\|"touch"\|"restart", "title": str?, "message": str?, "confirmText": str?, "cancelText": str?, "timeoutMs": int?, "autoConfirm": bool?, "pollIntervalMs": int?, "includeWatch": bool?, "variables": [ str \| { name?, address?, type?, size?, expect?, compare? } ] }` |
+| POST | `/api/v1/ui/confirm-cancel` | `{ "id": str }` 或 `?id=<自动确认 id>`；中止进行中的自动确认，返回 `{ id, cancelled }` |
 
-语义：调用即**阻塞**，由桌面宿主在 WebView2 界面弹出模态确认框，直到人工点「确定/取消」。
+语义：调用即**阻塞**。`autoConfirm=false`（默认）由桌面宿主在 WebView2 界面弹出模态确认框，直到人工点「确定/取消」；`autoConfirm=true` 时弹框**不显示「确定」**，改由网关轮询 `variables` 的期望值，全部满足即自动放行，界面只保留「取消」。
 
 - `kind` 缺省 `custom`；`button/card/touch/restart` 各带默认标题（“请按下按键 / 请刷卡 / 请触摸屏幕 / 请重启设备”）。
-- `timeoutMs` 缺省 60000，夹取范围 `[1000, 600000]`；**超时自动放行**（`timedOut=true`、`confirmed=true`），只有显式「取消」才返回 `confirmed=false`。
-- 无界面/headless 或未注入确认器时直接放行，`reason="no-ui"`。
+- `timeoutMs` 缺省 60000，夹取范围 `[1000, 600000]`。
+- **人工模式**：超时自动放行（`timedOut=true`、`confirmed=true`），只有显式「取消」才返回 `confirmed=false`。
+- **自动模式**：必须有至少一个带 `expect` 的变量，否则 `400 INVALID_PARAM_RANGE`；`pollIntervalMs` 缺省 200，夹取 `[50, 5000]`。判定通过返回 `confirmed=true, reason="auto-confirmed"`；超时仍未满足返回 `confirmed=false, timedOut=true, reason="auto-timeout"`（**不会**被当成通过）；被 `confirm-cancel` 中止返回 `confirmed=false, reason="auto-cancelled"`。
+- 无界面/headless 或未注入确认器时：人工模式直接放行（`reason="no-ui"`）；自动模式仍按期望值轮询判定，只是没有可视化提示。
 - 弹框链路自身异常时返回 `500 CONFIRM_FAILED`。
 
 **现场变量（弹框前读取 + 确认后校验）**：弹框前实时读取目标变量并随 `ui.confirm` 展示在弹框表格中，人工确认后再次读取，做前后对比与期望值校验。

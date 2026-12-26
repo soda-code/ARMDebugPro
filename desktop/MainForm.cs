@@ -361,6 +361,7 @@ internal sealed class MainForm : Form
             // 网关通常在这之前已就绪（后台线程与 Chromium 启动并行），此处等待成本接近于零
             _services = await _servicesTask;
             _services.Gateway.HumanActionConfirmer = ConfirmHumanActionAsync;
+            _services.Gateway.HumanActionAutoUi = PushAutoConfirmUi;
             await _services.Gateway.StartAsync();
             StartupTrace.Mark("gateway-started");
 
@@ -425,8 +426,16 @@ internal sealed class MainForm : Form
                 {
                     var cid = doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
                     bool confirmed = doc.RootElement.TryGetProperty("confirmed", out var cf) && cf.GetBoolean();
-                    if (!string.IsNullOrEmpty(cid) && _pendingConfirms.TryRemove(cid, out var tcs))
+                    if (string.IsNullOrEmpty(cid)) break;
+                    if (_pendingConfirms.TryRemove(cid, out var tcs))
+                    {
                         tcs.TrySetResult(confirmed);
+                    }
+                    else if (!confirmed)
+                    {
+                        // 自动确认模式没有等待中的 TCS：人工点「取消」时转发为网关侧中止
+                        _ = CancelAutoConfirmAsync(cid);
+                    }
                     break;
                 }
                 case "ui.confirm.shown":
@@ -493,6 +502,86 @@ internal sealed class MainForm : Form
         else Push();
 
         return AwaitHumanConfirmAsync(id, tcs, req.TimeoutMs);
+    }
+
+    /// <summary>
+    /// 自动确认模式的界面驱动：显示提示框、每轮刷新实测值、结束后关闭。全程不等人工点击，
+    /// 判定由网关侧按变量/内存/寄存器的期望值完成，因此界面卡顿也不影响自动化流程。
+    /// </summary>
+    private void PushAutoConfirmUi(HumanActionAutoEvent ev)
+    {
+        void Push()
+        {
+            try
+            {
+                string json;
+                if (ev.Phase == "close")
+                {
+                    json = JsonSerializer.Serialize(new
+                    {
+                        type = "ui.confirm.close",
+                        id = ev.Id,
+                        reason = ev.Reason,
+                        allMatched = ev.AllMatched,
+                        elapsedMs = ev.ElapsedMs
+                    });
+                }
+                else
+                {
+                    json = JsonSerializer.Serialize(new
+                    {
+                        type = ev.Phase == "show" ? "ui.confirm" : "ui.confirm.progress",
+                        id = ev.Id,
+                        autoConfirm = true,
+                        kind = ev.Request.Kind,
+                        title = ev.Request.Title,
+                        message = ev.Request.Message,
+                        confirmText = ev.Request.ConfirmText ?? "确定",
+                        cancelText = ev.Request.CancelText ?? "取消",
+                        timeoutMs = ev.Request.TimeoutMs,
+                        allMatched = ev.AllMatched,
+                        elapsedMs = ev.ElapsedMs,
+                        variables = MapConfirmVariables(ev.Variables)
+                    });
+                }
+                _webView.CoreWebView2?.PostWebMessageAsJson(json);
+            }
+            catch { /* 界面不可用时忽略：网关侧仍按期望值判定 */ }
+        }
+
+        if (_webView.IsHandleCreated && _webView.InvokeRequired) _webView.BeginInvoke(Push);
+        else Push();
+    }
+
+    /// <summary>把网关侧的变量快照投影成界面字段（含期望值、比较方式与实测状态）。</summary>
+    private static object[] MapConfirmVariables(IReadOnlyList<HumanActionVariableSnapshot>? vars) =>
+        (vars ?? Array.Empty<HumanActionVariableSnapshot>()).Select(v => (object)new
+        {
+            name = v.Name,
+            address = v.Address,
+            type = v.Type,
+            expect = v.Expect,
+            compare = v.Compare,
+            display = v.Display,
+            value = v.Value,
+            valid = v.Valid,
+            status = v.Status,
+            error = v.Error,
+            source = v.Source
+        }).ToArray();
+
+    /// <summary>把界面上的「取消」转发为网关侧的自动确认中止。</summary>
+    private async Task CancelAutoConfirmAsync(string id)
+    {
+        try
+        {
+            if (_services is null) return;
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("X-ArmDebug-LocalUI", "1");
+            using var _ = await http.PostAsync(
+                $"{KestrelGatewayHost.LocalUiOrigin}/api/v1/ui/confirm-cancel?id={Uri.EscapeDataString(id)}", null);
+        }
+        catch { /* 取消失败不影响界面已经关闭 */ }
     }
 
     private async Task<HumanActionConfirmResult> AwaitHumanConfirmAsync(
