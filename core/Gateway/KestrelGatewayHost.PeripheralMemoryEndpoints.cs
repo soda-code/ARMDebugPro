@@ -86,7 +86,9 @@ public sealed partial class KestrelGatewayHost
                 return Fail(409, ErrorCodes.XipNotMapped, "External memory controller not in XIP Memory-Mapped mode.");
             }
 
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             var (ok, data, err) = _arbiter.Backend.ReadMemory(addr, len, coreIndex ?? 0);
+            sw.Stop();
             if (!ok) return Fail(409, err ?? ErrorCodes.MemoryAccessFault, "Memory read failed.");
 
             var words = new List<string>();
@@ -99,7 +101,8 @@ public sealed partial class KestrelGatewayHost
                 length = data.Length,
                 regionName = DescribeMemoryRegion(addr),
                 accessWidth = _params.Get("mem.wordWidth", 8),
-                readDurationUs = 420,
+                // 真实测量整个探针往返耗时；USB 往返在毫秒量级，Stopwatch 自身开销可忽略
+                readDurationUs = (int)sw.Elapsed.TotalMicroseconds,
                 hex = Convert.ToHexString(data),
                 words
             });
@@ -181,6 +184,10 @@ public sealed partial class KestrelGatewayHost
             byte[] bytes;
             try { bytes = Convert.FromHexString(hexData); }
             catch (FormatException) { return Fail(400, ErrorCodes.InvalidParamRange, "Invalid 'data'（偶数长度十六进制字符串）。"); }
+            // Convert.FromHexString("") 返回空数组而不抛异常，会绕过上面的校验变成一次 0 字节写入并返回 200。
+            // 0 字节写入没有语义，按参数错误拒绝，避免把无效请求当成成功。
+            if (bytes.Length == 0)
+                return Fail(400, ErrorCodes.InvalidParamRange, "Invalid 'data'（不能为空，需偶数长度十六进制字符串）。");
             var (ok, err) = _arbiter.Backend.WriteMemory(addr, bytes);
             return ok ? Ok(new { address = $"0x{addr:X8}", writtenBytes = bytes.Length }) : Fail(409, err!, "Memory write failed.");
         });

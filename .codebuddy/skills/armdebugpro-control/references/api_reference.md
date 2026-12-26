@@ -115,7 +115,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/memory/read?address=&length=&coreIndex=` | 读内存，`length` 字节（夹取 `[1,16384]`，默认 256）；`address` 非法 → `400 INVALID_PARAM_RANGE`；命中 XIP 守卫未 bypass → `409 XIP_NOT_MAPPED` |
-| POST | `/memory/write` | `{ "address": hex, "data": "<hex 字符串>" }`；缺字段 / `address` 非法 / `data` 非偶数长度十六进制 → `400 INVALID_PARAM_RANGE` |
+| POST | `/memory/write` | `{ "address": hex, "data": "<hex 字符串>" }`；缺字段 / `address` 非法 / `data` 为空或非偶数长度十六进制 → `400 INVALID_PARAM_RANGE` |
 | GET | `/memory/search?startAddress=&length=&pattern=&encoding=&bypassXipGuard=` | 内存搜索：`length` 夹取 `[1,16384]`（默认 1024）；`encoding=hex` 或 `pattern` 以 `0x` 开头时按十六进制解析（`0x` 前缀不计入长度，允许空格/短横线分隔；奇数长度报 `400`），否则按 UTF-8 文本搜索；命中 XIP `0x90000000..0x9FFFFFFF` 且 `mem.xipGuardEnabled` 时返回 `409 XIP_NOT_MAPPED`，可用 `bypassXipGuard=true` 跳过。返回 `{ startAddress, length, pattern, encoding: "hex"\|"text", matchCount, matches[] }`（最多 1024 个命中） |
 
 > **判成功的读写校验**：`/memory/write` 没有内建校验，写后必须再 `/memory/read` 读回比对；`/registers/write` 可传 `verify=true` 由后端回读，不一致返回 `REGISTER_VERIFY_FAILED`。`/registers/read`、`/core/registers`（内核寄存器组）在运行态会返回 `TARGET_NOT_HALTED`，读前先 `/core/control {action:"halt"}`。
