@@ -66,15 +66,17 @@ public static class WebAssets
 
     private static string ResourceDigest(Assembly asm, (string ResourceName, string RelativePath)[] files)
     {
-        using var sha = SHA256.Create();
-        using var all = new MemoryStream();
+        // 流式摘要：避免把全部内嵌前端资源先拼进 MemoryStream 再 ToArray()（启动期双份临时分配）
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[64 * 1024];
         foreach (var (resName, _) in files)
         {
             using var s = asm.GetManifestResourceStream(resName);
             if (s is null) continue;
-            s.CopyTo(all);
+            int read;
+            while ((read = s.Read(buffer, 0, buffer.Length)) > 0) sha.AppendData(buffer, 0, read);
         }
-        return Convert.ToHexString(sha.ComputeHash(all.ToArray()));
+        return Convert.ToHexString(sha.GetHashAndReset());
     }
 
     private static void CleanupOldCaches(string webRoot, string activeHash)

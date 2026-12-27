@@ -8,17 +8,19 @@ using Microsoft.AspNetCore.Http;
 
 namespace ArmDebugPro.Core.Gateway;
 
-/// <summary>人工操作确认请求：用于测试流程中「按键/刷卡/触摸屏/重启」等需要人动手的检查点。</summary>
+/// <summary>
+/// 现场采集式操作确认请求：确认弹框不再提供「确定 / 取消」按钮，
+/// 由网关持续采集变量（符号 / 监控列表）、内存（显式地址）与内核寄存器，
+/// 依据期望值或数值变化自动判定是否继续。
+/// </summary>
 public sealed record HumanActionConfirmRequest(
     string Kind,
     string Title,
     string Message,
-    string? ConfirmText,
-    string? CancelText,
     int TimeoutMs,
     IReadOnlyList<HumanActionVariableSnapshot>? Variables = null,
-    bool AutoConfirm = false,
-    int PollIntervalMs = 200);
+    int PollIntervalMs = 200,
+    string Mode = "change");
 
 /// <summary>
 /// 自动确认模式下推送给界面的事件（不需要人工点击）：
@@ -33,7 +35,7 @@ public sealed record HumanActionAutoEvent(
     int ElapsedMs,
     string? Reason);
 
-/// <summary>确认框附带变量在弹框时刻的真实读取结果（地址来自符号表 / 监控列表 / 显式地址）。</summary>
+/// <summary>确认框附带的观测项在弹框时刻的真实读取结果（符号表 / 监控列表 / 显式地址 / 内核寄存器）。</summary>
 public sealed record HumanActionVariableSnapshot(
     string Name,
     string? Address,
@@ -47,19 +49,13 @@ public sealed record HumanActionVariableSnapshot(
     string? Error,
     string Source);
 
-/// <summary>人工操作确认结果。<see cref="TimedOut"/> 为 true 表示超时（按约定自动放行）。</summary>
+/// <summary>自动确认结果。<see cref="TimedOut"/> 为 true 表示等待超时（按失败结束，不当通过）。</summary>
 public sealed record HumanActionConfirmResult(bool Confirmed, bool TimedOut, string? Reason);
 
 public sealed partial class KestrelGatewayHost
 {
     /// <summary>
-    /// 由桌面宿主（WebView2）注入：向界面弹模态确认框并等待人工点「确定/取消」。
-    /// headless 或无界面时为 null，此时端点直接放行（无人可确认）。
-    /// </summary>
-    public Func<HumanActionConfirmRequest, Task<HumanActionConfirmResult>>? HumanActionConfirmer { get; set; }
-
-    /// <summary>
-    /// 自动确认模式的界面通知（不等待点击）。为 null 时（headless）端点仍按变量自动判定，
+    /// 自动确认模式的界面通知（不等待点击）。为 null 时（headless）端点仍按变量/内存/寄存器自动判定，
     /// 只是没有可视提示，因此自动化脚本在无界面环境下同样可用。
     /// </summary>
     public Action<HumanActionAutoEvent>? HumanActionAutoUi { get; set; }
@@ -67,11 +63,11 @@ public sealed partial class KestrelGatewayHost
     /// <summary>正在进行的自动确认会话 id。</summary>
     private readonly ConcurrentDictionary<string, byte> _autoConfirmActive = new();
 
-    /// <summary>已被人工中止的自动确认会话 id（轮询循环每轮检查一次）。</summary>
+    /// <summary>已被脚本显式中止的自动确认会话 id（轮询循环每轮检查一次）。</summary>
     private readonly ConcurrentDictionary<string, byte> _autoConfirmCancelled = new();
 
     /// <summary>
-    /// 中止一个进行中的自动确认（由界面「取消」按钮或 API 触发）。
+    /// 中止一个进行中的自动确认（由 API 触发；界面已无取消按钮）。
     /// 只有会话确实在跑才返回 true，避免对不存在的 id 报告成功、也不留下永不清理的标记。
     /// </summary>
     public bool CancelAutoConfirm(string id) =>
@@ -83,8 +79,11 @@ public sealed partial class KestrelGatewayHost
     public void LogAudit(string source, string level, string message) =>
         AddAuditLog(new { ts = DateTime.Now.ToString("HH:mm:ss.fff"), source, level, message });
 
-    /// <summary>一次确认框最多附带的变量数，避免弹框渲染与读取开销过大。</summary>
-    private const int MaxConfirmVariables = 16;
+    /// <summary>一次确认框最多附带的观测项数，避免弹框渲染与读取开销过大。</summary>
+    private const int MaxConfirmVariables = 48;
+
+    /// <summary>默认采集时最多带入的监控变量数（寄存器另行补充）。</summary>
+    private const int MaxDefaultWatchVariables = 16;
 
     private sealed record VariableSpec(
         string Name,
@@ -95,7 +94,8 @@ public sealed partial class KestrelGatewayHost
         string Compare,
         string Source,
         int BitOffset = 0,
-        int BitWidth = 0);
+        int BitWidth = 0,
+        int? RegisterIndex = null);
 
     private sealed record VariableRead(
         VariableSpec Spec,
@@ -109,12 +109,24 @@ public sealed partial class KestrelGatewayHost
         string? Error,
         string Status);
 
+    /// <summary>一轮读取内复用同一份寄存器快照，避免每个寄存器各自触发一次 DLL 批量读取。</summary>
+    private sealed class RegisterReadCache
+    {
+        public bool Loaded { get; set; }
+        public IReadOnlyList<CoreRegister>? Registers { get; set; }
+        public string? Error { get; set; }
+    }
+
     private void MapUserConfirmEndpoints(WebApplication app)
     {
-        // --- 人工操作确认（human-in-the-loop）---
-        // 语义：调用即阻塞，直到人工在界面点「确定/取消」；超时自动放行（仅显式「取消」才中止）。
-        // 弹框可附带「现场变量」：弹框前实时读取目标变量（符号名 / 显式地址 / 默认监控变量），
-        // 确认后再读一次做前后对比与期望值校验，结果随响应返回，供自动化断言。
+        // --- 现场采集自动确认 ---
+        // 语义：调用即阻塞，网关按「变量 / 内存 / 寄存器」自动判定，满足条件立即放行，超时按失败结束。
+        // 观测项来源（可组合）：
+        //   variables：符号名 / 监控变量 / @地址 / reg:寄存器，可带 =期望值；
+        //   memory：显式内存地址（0x...）；
+        //   registers：内核寄存器（R0-R15 / xPSR / MSP / PSP）；
+        //   均未给出时默认组合「监控列表变量 + 内核寄存器」。
+        // 判定规则：只要存在期望值，就要求全部期望值满足；否则以「任一项相对基线发生变化」作为判定通过。
         app.MapPost("/api/v1/ui/confirm-human-action", async (HttpContext ctx) =>
         {
             JsonElement body = default;
@@ -128,107 +140,85 @@ public sealed partial class KestrelGatewayHost
             string kind = GetStr(body, "kind") ?? "custom";
             string title = GetStr(body, "title") is { Length: > 0 } t ? t : DefaultHumanActionTitle(kind);
             string message = GetStr(body, "message") ?? "";
-            string? confirmText = GetStr(body, "confirmText");
-            string? cancelText = GetStr(body, "cancelText");
             int timeoutMs = 60000;
             if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("timeoutMs", out var to) && to.TryGetInt32(out var tv))
                 timeoutMs = Math.Clamp(tv, 1000, 600000);
-
-            bool autoConfirm = body.ValueKind == JsonValueKind.Object
-                && body.TryGetProperty("autoConfirm", out var ac)
-                && ac.ValueKind == JsonValueKind.True;
             int pollIntervalMs = 200;
             if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("pollIntervalMs", out var pi) && pi.TryGetInt32(out var piv))
                 pollIntervalMs = Math.Clamp(piv, 50, 5000);
 
-            // 弹框前：解析变量规格并从目标读取真实值
-            var specs = ParseConfirmVariables(body);
-            var before = specs.Select(ResolveAndReadVariable).ToList();
+            // 弹框前：解析观测项（变量 / 内存 / 寄存器）并从目标读取真实值作为基线
+            var specs = ParseConfirmSpecs(body);
+            if (specs.Count == 0)
+                return Fail(400, ErrorCodes.InvalidParamRange,
+                    "没有可采集的观测项：请添加变量（如 g_flag=1）、内存（如 @0x20000000:u32=0x1234）或寄存器（如 reg:R0=0x20000000）。");
 
-            var req = new HumanActionConfirmRequest(kind, title, message, confirmText, cancelText, timeoutMs,
-                before.Select(ToSnapshot).ToList(), autoConfirm, pollIntervalMs);
+            bool expectMode = specs.Any(s => s.Expect is not null);
+            var before = ReadAll(specs);
 
-            HumanActionConfirmResult result;
-            List<VariableRead> after;
+            // 变化检测模式必须有可读基线，否则无从判断；直接报错而不是空转到超时
+            if (!expectMode && !before.Any(r => r.Valid))
+                return Fail(409, ErrorCodes.ConfirmFailed,
+                    "自动确认缺少判定依据：变量 / 内存 / 寄存器均不可读（请确认探针已连接、内核已 Halt，或改用带期望值的写法）。");
 
-            if (autoConfirm)
+            var req = new HumanActionConfirmRequest(kind, title, message, timeoutMs,
+                before.Select(ToSnapshot).ToList(), pollIntervalMs, expectMode ? "expect" : "change");
+
+            // 允许调用方自带 id，便于脚本侧直接 confirm-cancel 中止
+            var requestedId = GetStr(body, "id");
+            var autoId = string.IsNullOrWhiteSpace(requestedId)
+                ? "auto-" + Guid.NewGuid().ToString("N")
+                : requestedId;
+            var ui = HumanActionAutoUi;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool matched = false, cancelled = false;
+            List<VariableRead> after = before;
+
+            // 先登记再通知界面：界面/脚本一拿到 id 就取消也能命中
+            _autoConfirmActive[autoId] = 0;
+            ui?.Invoke(new HumanActionAutoEvent("show", autoId, req,
+                before.Select(ToSnapshot).ToList(), false, 0, null));
+
+            try
             {
-                // 自动确认：不再等人工点「确定」，改为轮询变量/内存/寄存器，期望值全部满足即放行。
-                // 没有任何期望值就没有判定依据，直接拒绝，避免退化成「等满超时」的空转。
-                if (!specs.Any(s => s.Expect is not null))
-                    return Fail(400, ErrorCodes.InvalidParamRange,
-                        "autoConfirm 需要至少一个带期望值的变量（如 --var g_flag=1 或 --var @0x20000000:u32=0xA5A5）。");
-
-                // 允许调用方自带 id，便于脚本侧或运维直接 confirm-cancel 中止
-                var requestedId = GetStr(body, "id");
-                var autoId = string.IsNullOrWhiteSpace(requestedId)
-                    ? "auto-" + Guid.NewGuid().ToString("N")
-                    : requestedId;
-                var ui = HumanActionAutoUi;
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                bool matched = false, cancelled = false;
-                after = before;
-
-                // 先登记再通知界面：界面/脚本一拿到 id 就取消也能命中
-                _autoConfirmActive[autoId] = 0;
-                ui?.Invoke(new HumanActionAutoEvent("show", autoId, req,
-                    before.Select(ToSnapshot).ToList(), false, 0, null));
-
-                try
+                while (true)
                 {
-                    while (true)
-                    {
-                        after = specs.Select(ResolveAndReadVariable).ToList();
-                        matched = AllExpectMatched(specs, after);
-                        int elapsed = (int)sw.ElapsedMilliseconds;
+                    after = ReadAll(specs);
+                    matched = expectMode
+                        ? AllExpectMatched(specs, after)
+                        : AnyValueChanged(before, after);
+                    int elapsed = (int)sw.ElapsedMilliseconds;
 
-                        // 每轮都把实测值推给界面，避免「弹出后一直显示旧值」的错觉
-                        ui?.Invoke(new HumanActionAutoEvent("progress", autoId, req,
-                            after.Select(ToSnapshot).ToList(), matched, elapsed, null));
+                    // 每轮都把实测值推给界面，避免「弹出后一直显示旧值」的错觉
+                    ui?.Invoke(new HumanActionAutoEvent("progress", autoId, req,
+                        after.Select(ToSnapshot).ToList(), matched, elapsed, null));
 
-                        if (matched) break;
-                        if (_autoConfirmCancelled.TryRemove(autoId, out _)) { cancelled = true; break; }
-                        if (elapsed >= timeoutMs) break;
-                        await Task.Delay(pollIntervalMs);
-                    }
+                    if (matched) break;
+                    if (_autoConfirmCancelled.TryRemove(autoId, out _)) { cancelled = true; break; }
+                    if (elapsed >= timeoutMs) break;
+                    await Task.Delay(pollIntervalMs);
                 }
-                finally
-                {
-                    _autoConfirmActive.TryRemove(autoId, out _);
-                    _autoConfirmCancelled.TryRemove(autoId, out _);
-                }
-
-                result = matched
-                    ? new HumanActionConfirmResult(true, false, "auto-confirmed")
-                    : cancelled
-                        ? new HumanActionConfirmResult(false, false, "auto-cancelled")
-                        : new HumanActionConfirmResult(false, true, "auto-timeout");
-
-                ui?.Invoke(new HumanActionAutoEvent("close", autoId, req,
-                    after.Select(ToSnapshot).ToList(), matched, (int)sw.ElapsedMilliseconds, result.Reason));
             }
-            else
+            finally
             {
-                var confirmer = HumanActionConfirmer;
-                if (confirmer is null)
-                {
-                    result = new HumanActionConfirmResult(true, false, "no-ui");
-                }
-                else
-                {
-                    try { result = await confirmer(req); }
-                    catch (Exception ex)
-                    {
-                        return Fail(500, ErrorCodes.ConfirmFailed, "人工确认界面异常：" + ex.Message);
-                    }
-                }
-
-                // 人工操作完成后再次读取真实变量，做前后对比与期望校验
-                after = specs.Select(ResolveAndReadVariable).ToList();
+                _autoConfirmActive.TryRemove(autoId, out _);
+                _autoConfirmCancelled.TryRemove(autoId, out _);
             }
+
+            string reason = matched
+                ? (expectMode ? "auto-confirmed" : "auto-changed")
+                : cancelled
+                    ? "auto-cancelled"
+                    : "auto-timeout";
+            var result = new HumanActionConfirmResult(matched, !matched && !cancelled, reason);
+            int elapsedMs = (int)sw.ElapsedMilliseconds;
+
+            ui?.Invoke(new HumanActionAutoEvent("close", autoId, req,
+                after.Select(ToSnapshot).ToList(), matched, elapsedMs, reason));
+
+            // 前后对比：区分「本来就这样」和「操作后变化」，结果随响应返回供自动化断言
             var analysis = new List<object>(specs.Count);
-            bool allMatched = true;
-            int matchedCount = 0, changedCount = 0;
+            int matchedCount = 0, expectCount = 0, changedCount = 0;
 
             for (int i = 0; i < specs.Count; i++)
             {
@@ -236,7 +226,7 @@ public sealed partial class KestrelGatewayHost
                 var b = before[i];
                 var a = after[i];
                 bool valid = a.Valid || b.Valid;
-                bool? matched = null;
+                bool? varMatched = null;
                 string status;
                 string? error = a.Error ?? b.Error;
 
@@ -251,14 +241,18 @@ public sealed partial class KestrelGatewayHost
                 else
                 {
                     var pick = a.Valid ? a : b;
-                    matched = CompareVariableValue(spec.Expect, spec.Compare, pick.Value, pick.Display);
-                    status = matched.Value ? "OK" : "MISMATCH";
+                    varMatched = CompareVariableValue(spec.Expect, spec.Compare, pick.Value, pick.Display);
+                    status = varMatched.Value ? "OK" : "MISMATCH";
                 }
 
                 bool changed = b.Valid && a.Valid
                     && (b.Value != a.Value || !string.Equals(b.Display, a.Display, StringComparison.Ordinal));
                 if (changed) changedCount++;
-                if (status == "OK") matchedCount++; else allMatched = false;
+                if (spec.Expect is not null)
+                {
+                    expectCount++;
+                    if (status == "OK") matchedCount++;
+                }
 
                 analysis.Add(new
                 {
@@ -272,53 +266,59 @@ public sealed partial class KestrelGatewayHost
                     before = new { valid = b.Valid, value = b.Value, display = b.Display, error = b.Error },
                     after = new { valid = a.Valid, value = a.Value, display = a.Display, error = a.Error },
                     changed,
-                    matched,
+                    matched = varMatched,
                     status,
                     error
                 });
             }
 
-            var varNote = analysis.Count == 0 ? "" : $"，变量 {matchedCount}/{analysis.Count} 符合预期";
-            if (autoConfirm)
+            bool allMatched = matchedCount == expectCount;
+            if (expectMode)
             {
                 AddAuditLog(new
                 {
                     ts = DateTime.Now.ToString("HH:mm:ss.fff"),
                     source = "UI",
                     level = result.Confirmed ? "INFO" : "WARN",
-                    message = $"自动确认{(result.Confirmed ? "通过" : result.TimedOut ? "超时未满足" : "已取消")}: {title}{varNote}"
-                });
-            }
-            else if (HumanActionConfirmer is null)
-            {
-                AddAuditLog(new
-                {
-                    ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "API", level = "INFO",
-                    message = $"人工确认(无界面自动放行): {title}{varNote}"
+                    message = result.Confirmed
+                        ? $"自动确认通过（期望值达标）: {title}，{matchedCount}/{expectCount} 项符合预期"
+                        : cancelled
+                            ? $"自动确认已取消: {title}"
+                            : $"自动确认超时未满足: {title}，{matchedCount}/{expectCount} 项符合预期"
                 });
             }
             else
             {
                 AddAuditLog(new
                 {
-                    ts = DateTime.Now.ToString("HH:mm:ss.fff"), source = "UI", level = "INFO",
-                    message = $"人工确认[{kind}] {(result.Confirmed ? "通过" : "取消")}{(result.TimedOut ? "(超时自动放行)" : "")}: {title}{varNote}"
+                    ts = DateTime.Now.ToString("HH:mm:ss.fff"),
+                    source = "UI",
+                    level = result.Confirmed ? "INFO" : "WARN",
+                    message = result.Confirmed
+                        ? $"自动确认通过（检测到变量/内存/寄存器变化）: {title}，{changedCount} 项变化"
+                        : cancelled
+                            ? $"自动确认已取消: {title}"
+                            : $"自动确认超时（未检测到变化）: {title}"
                 });
             }
 
             return Ok(new
             {
+                id = autoId,
                 confirmed = result.Confirmed,
                 timedOut = result.TimedOut,
                 reason = result.Reason,
+                mode = req.Mode,
+                elapsedMs,
                 allMatched,
                 matchedCount,
+                expectCount,
                 changedCount,
                 variables = analysis
             });
         });
 
-        // 人工中止进行中的自动确认（界面点「取消」，或脚本主动取消）
+        // 脚本主动中止进行中的自动确认（界面已无取消按钮）
         app.MapPost("/api/v1/ui/confirm-cancel", async (HttpContext ctx) =>
         {
             string? id = ctx.Request.Query["id"];
@@ -342,17 +342,17 @@ public sealed partial class KestrelGatewayHost
         });
     }
 
-    // --- 现场变量：规格解析 / 解析地址并读取 / 期望值比较 ---
+    // --- 观测项来源：变量（符号 / 监控列表）、内存（显式地址）、寄存器 ---
 
-    private List<VariableSpec> ParseConfirmVariables(JsonElement body)
+    private List<VariableSpec> ParseConfirmSpecs(JsonElement body)
     {
         var specs = new List<VariableSpec>();
-        JsonElement vars = default;
-        bool hasArray = body.ValueKind == JsonValueKind.Object
-            && body.TryGetProperty("variables", out vars)
-            && vars.ValueKind == JsonValueKind.Array;
+        bool hasExplicit = false;
 
-        if (hasArray)
+        // 显式变量：符号名 / @地址 / reg:寄存器（字符串或对象）
+        if (body.ValueKind == JsonValueKind.Object
+            && body.TryGetProperty("variables", out var vars)
+            && vars.ValueKind == JsonValueKind.Array)
         {
             foreach (var el in vars.EnumerateArray())
             {
@@ -365,34 +365,97 @@ public sealed partial class KestrelGatewayHost
                 if (spec is not null) specs.Add(spec);
                 if (specs.Count >= MaxConfirmVariables) break;
             }
-            return specs;
+            hasExplicit |= specs.Count > 0;
         }
 
-        // 未显式给出 variables 时，默认结合当前监控变量（watch 列表）做现场快照
+        // 显式内存地址：0x... 或 @0x...
+        if (body.ValueKind == JsonValueKind.Object
+            && body.TryGetProperty("memory", out var mem)
+            && mem.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var el in mem.EnumerateArray())
+            {
+                var spec = el.ValueKind switch
+                {
+                    JsonValueKind.String => ParseMemorySpec(el.GetString()),
+                    JsonValueKind.Object => ParseVariableSpecObject(el),
+                    _ => null
+                };
+                if (spec is not null && spec.Address is not null)
+                {
+                    specs.Add(spec);
+                    hasExplicit = true;
+                }
+                if (specs.Count >= MaxConfirmVariables) return specs;
+            }
+        }
+
+        // 显式内核寄存器：R0-R15 / xPSR / MSP / PSP
+        if (body.ValueKind == JsonValueKind.Object
+            && body.TryGetProperty("registers", out var regs)
+            && regs.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var el in regs.EnumerateArray())
+            {
+                var spec = el.ValueKind switch
+                {
+                    JsonValueKind.String => ParseRegisterSpecString(el.GetString()),
+                    JsonValueKind.Object => ParseRegisterSpecObject(el),
+                    _ => null
+                };
+                if (spec is not null)
+                {
+                    specs.Add(spec);
+                    hasExplicit = true;
+                }
+                if (specs.Count >= MaxConfirmVariables) return specs;
+            }
+        }
+
+        if (hasExplicit) return specs;
+
+        // 未显式给出观测项：自动结合「监控变量 + 内核寄存器」做现场采集
         bool includeWatch = !(body.ValueKind == JsonValueKind.Object
             && body.TryGetProperty("includeWatch", out var iw)
             && iw.ValueKind == JsonValueKind.False);
-        if (!includeWatch) return specs;
-
-        foreach (var w in _watchList.Values
-                     .OrderBy(w => w.Path, StringComparer.Ordinal)
-                     .Take(MaxConfirmVariables))
+        if (includeWatch)
         {
-            specs.Add(new VariableSpec(
-                w.Path,
-                w.Address,
-                string.IsNullOrWhiteSpace(w.DataType) ? "u32" : w.DataType,
-                w.ByteSize > 0 ? w.ByteSize : null,
-                null,
-                "eq",
-                "watch",
-                w.BitOffset,
-                w.BitWidth));
+            foreach (var w in _watchList.Values
+                         .OrderBy(w => w.Path, StringComparer.Ordinal)
+                         .Take(MaxDefaultWatchVariables))
+            {
+                specs.Add(new VariableSpec(
+                    w.Path,
+                    w.Address,
+                    string.IsNullOrWhiteSpace(w.DataType) ? "u32" : w.DataType,
+                    w.ByteSize > 0 ? w.ByteSize : null,
+                    null,
+                    "eq",
+                    "watch",
+                    w.BitOffset,
+                    w.BitWidth));
+            }
         }
+
+        bool includeRegisters = !(body.ValueKind == JsonValueKind.Object
+            && body.TryGetProperty("includeRegisters", out var ir)
+            && ir.ValueKind == JsonValueKind.False);
+        if (includeRegisters) AddDefaultRegisterSpecs(specs);
+
         return specs;
     }
 
-    /// <summary>字符串规格：<c>NAME[=期望]</c> 或 <c>@ADDR[:TYPE][=期望]</c>（运算符 = != &gt;= &lt;= &gt; &lt; ~）。</summary>
+    /// <summary>未显式指定观测项时补充内核寄存器；目标未暂停（寄存器不可读）时自动跳过。</summary>
+    private void AddDefaultRegisterSpecs(List<VariableSpec> specs)
+    {
+        var (ok, regs, _) = _arbiter.Backend.GetCoreRegisters(0);
+        if (!ok || regs is null) return;
+        foreach (var r in regs)
+            specs.Add(new VariableSpec(CanonicalRegisterName(r.Index), null, "u32", 4,
+                null, "eq", "register", 0, 0, r.Index));
+    }
+
+    /// <summary>字符串规格：<c>NAME[=期望]</c> / <c>@ADDR[:TYPE][=期望]</c> / <c>reg:REG[=期望]</c>（运算符 = != &gt;= &lt;= &gt; &lt; ~）。</summary>
     private static VariableSpec? ParseVariableSpecString(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
@@ -413,6 +476,10 @@ public sealed partial class KestrelGatewayHost
         }
         if (left.Length == 0) return null;
 
+        // 寄存器：reg:R0 / $R0（显式前缀，避免与同名符号混淆）
+        if (left.StartsWith("reg:", StringComparison.OrdinalIgnoreCase) || left.StartsWith("$", StringComparison.Ordinal))
+            return ParseRegisterSpec(left, expect, compare, "register");
+
         if (left.StartsWith("@", StringComparison.Ordinal) || left.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
             var addrText = left.StartsWith("@", StringComparison.Ordinal) ? left[1..].Trim() : left;
@@ -431,14 +498,56 @@ public sealed partial class KestrelGatewayHost
         return new VariableSpec(left, null, null, null, expect, compare, "symbol");
     }
 
+    /// <summary>memory 数组的字符串项：必须给出地址（0x... / @0x...），来源标记为 memory。</summary>
+    private static VariableSpec? ParseMemorySpec(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var text = raw.Trim();
+        if (!text.StartsWith("@", StringComparison.Ordinal)
+            && !text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) return null;
+        var spec = ParseVariableSpecString(text);
+        return spec is null ? null : spec with { Source = "memory" };
+    }
+
     private static VariableSpec? ParseVariableSpecObject(JsonElement el)
     {
+        string? source = el.TryGetProperty("source", out var src) && src.ValueKind == JsonValueKind.String
+            ? src.GetString()
+            : null;
+        if (string.Equals(source, "register", StringComparison.OrdinalIgnoreCase)
+            || el.TryGetProperty("register", out _))
+            return ParseRegisterSpecObject(el);
+
         string? name = el.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
         string? addrRaw = el.TryGetProperty("address", out var ad) && ad.ValueKind == JsonValueKind.String ? ad.GetString() : null;
         ulong? address = TryParseAddress(addrRaw, out var parsed) ? parsed : null;
         string? type = el.TryGetProperty("type", out var ty) && ty.ValueKind == JsonValueKind.String ? ty.GetString() : null;
         int? size = el.TryGetProperty("size", out var sz) && sz.TryGetInt32(out var szv) && szv > 0 ? szv : null;
-        string? expect = el.TryGetProperty("expect", out var ex)
+        string? expect = ReadExpectText(el);
+        string? compareRaw = el.TryGetProperty("compare", out var cp) && cp.ValueKind == JsonValueKind.String ? cp.GetString() : null;
+
+        var (expectValue, compare) = SplitExpectOperator(expect, compareRaw);
+        if (string.IsNullOrWhiteSpace(name) && address is null) return null;
+        string specSource = address is not null
+            ? (string.Equals(source, "memory", StringComparison.OrdinalIgnoreCase) ? "memory" : "address")
+            : "symbol";
+        return new VariableSpec(name ?? "", address, type, size, expectValue, compare, specSource);
+    }
+
+    private static VariableSpec? ParseRegisterSpecObject(JsonElement el)
+    {
+        string? name = el.TryGetProperty("register", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+        if (string.IsNullOrWhiteSpace(name)
+            && el.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
+            name = n.GetString();
+        string? expect = ReadExpectText(el);
+        string? compareRaw = el.TryGetProperty("compare", out var cp) && cp.ValueKind == JsonValueKind.String ? cp.GetString() : null;
+        var (expectValue, compare) = SplitExpectOperator(expect, compareRaw);
+        return ParseRegisterSpec(name, expectValue, compare, "register");
+    }
+
+    private static string? ReadExpectText(JsonElement el) =>
+        el.TryGetProperty("expect", out var ex)
             ? ex.ValueKind switch
             {
                 JsonValueKind.String => ex.GetString(),
@@ -448,12 +557,65 @@ public sealed partial class KestrelGatewayHost
                 _ => null
             }
             : null;
-        string? compareRaw = el.TryGetProperty("compare", out var cp) && cp.ValueKind == JsonValueKind.String ? cp.GetString() : null;
 
-        var (expectValue, compare) = SplitExpectOperator(expect, compareRaw);
-        if (string.IsNullOrWhiteSpace(name) && address is null) return null;
-        return new VariableSpec(name ?? "", address, type, size, expectValue, compare,
-            address is not null ? "address" : "symbol");
+    // ARM Cortex-M 内核寄存器别名（编号与 SEGGER J-Link 一致：0-15=R0-R15, 16=xPSR, 17=MSP, 18=PSP）
+    private static readonly Dictionary<string, int> RegisterIndexByName = BuildRegisterIndexMap();
+
+    private static Dictionary<string, int> BuildRegisterIndexMap()
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i <= 15; i++) map[$"R{i}"] = i;
+        map["SP"] = 13;
+        map["LR"] = 14;
+        map["PC"] = 15;
+        map["XPSR"] = 16;
+        map["MSP"] = 17;
+        map["PSP"] = 18;
+        return map;
+    }
+
+    private static string CanonicalRegisterName(int index) => index switch
+    {
+        >= 0 and <= 12 => $"R{index}",
+        13 => "SP",
+        14 => "LR",
+        15 => "PC",
+        16 => "xPSR",
+        17 => "MSP",
+        18 => "PSP",
+        _ => $"R{index}"
+    };
+
+    private static VariableSpec? ParseRegisterSpec(string? rawName, string? expect, string compare, string source)
+    {
+        if (string.IsNullOrWhiteSpace(rawName)) return null;
+        var name = rawName.Trim();
+        if (name.StartsWith("$", StringComparison.Ordinal)) name = name[1..].Trim();
+        if (name.StartsWith("reg:", StringComparison.OrdinalIgnoreCase)) name = name[4..].Trim();
+        if (!RegisterIndexByName.TryGetValue(name, out int index)) return null;
+        return new VariableSpec(CanonicalRegisterName(index), null, "u32", 4, expect, compare, source, 0, 0, index);
+    }
+
+    /// <summary>registers 数组的字符串项：<c>R0</c> / <c>R0=期望</c>。</summary>
+    private static VariableSpec? ParseRegisterSpecString(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var text = raw.Trim();
+
+        string left = text;
+        string? expect = null;
+        string compare = "eq";
+        foreach (var op in new[] { "!=", ">=", "<=", "==", "=", ">", "<", "~" })
+        {
+            int idx = text.IndexOf(op, StringComparison.Ordinal);
+            if (idx <= 0) continue;
+            left = text[..idx].Trim();
+            var expRaw = text[(idx + op.Length)..].Trim();
+            expect = expRaw.Length == 0 ? null : expRaw;
+            compare = NormalizeCompare(op);
+            break;
+        }
+        return ParseRegisterSpec(left, expect, compare, "register");
     }
 
     /// <summary>把 <c>expect</c> 内嵌的运算符（如 <c>&gt;=100</c>）拆成值与比较方式。</summary>
@@ -482,9 +644,20 @@ public sealed partial class KestrelGatewayHost
         _ => "eq"
     };
 
-    /// <summary>解析变量地址与类型，并从目标内存实时读取解码；失败时给出状态与错误码。</summary>
-    private VariableRead ResolveAndReadVariable(VariableSpec spec)
+    // --- 读取：一轮内多个观测项共享同一份寄存器快照 ---
+
+    private List<VariableRead> ReadAll(List<VariableSpec> specs)
     {
+        var cache = new RegisterReadCache();
+        return specs.Select(s => ResolveAndReadVariable(s, cache)).ToList();
+    }
+
+    /// <summary>解析变量地址与类型，并从目标内存实时读取解码；寄存器走内核寄存器读取。失败时给出状态与错误码。</summary>
+    private VariableRead ResolveAndReadVariable(VariableSpec spec, RegisterReadCache registerCache)
+    {
+        if (spec.RegisterIndex is int registerIndex)
+            return ReadRegister(spec, registerIndex, registerCache);
+
         string name = spec.Name;
         string? type = spec.Type;
         int size = spec.Size ?? 0;
@@ -543,11 +716,33 @@ public sealed partial class KestrelGatewayHost
             valid ? dv.Display : "--", error, valid ? "OK" : "READ_FAILED");
     }
 
+    /// <summary>读取一个内核寄存器。目标运行中/未连接时后端直接返回错误码，不会弹出 J-Link 原生错误框。</summary>
+    private VariableRead ReadRegister(VariableSpec spec, int registerIndex, RegisterReadCache cache)
+    {
+        if (!cache.Loaded)
+        {
+            cache.Loaded = true;
+            var (ok, regs, err) = _arbiter.Backend.GetCoreRegisters(0);
+            cache.Registers = ok ? regs : null;
+            cache.Error = ok ? null : (err ?? ErrorCodes.RegisterReadFailed);
+        }
+
+        var reg = cache.Registers?.FirstOrDefault(r => r.Index == registerIndex);
+        if (reg is null)
+        {
+            return new VariableRead(spec, spec.Name, null, "u32", 4, false, null, "--",
+                cache.Error ?? ErrorCodes.RegisterReadFailed, "READ_FAILED");
+        }
+
+        return new VariableRead(spec, spec.Name, null, "u32", 4, true, reg.Value,
+            $"0x{reg.Value:X8}", null, "OK");
+    }
+
     private static HumanActionVariableSnapshot ToSnapshot(VariableRead r) =>
         new(r.Name, r.Address, r.Type, r.Spec.Expect, r.Spec.Compare, r.Display, r.Value,
             r.Valid, r.Status, r.Error, r.Spec.Source);
 
-    /// <summary>判定所有「带期望值」的变量是否都已满足——这就是自动确认的放行条件。</summary>
+    /// <summary>判定所有「带期望值」的观测项是否都已满足——期望值模式下的放行条件。</summary>
     private static bool AllExpectMatched(List<VariableSpec> specs, List<VariableRead> reads)
     {
         for (int i = 0; i < specs.Count; i++)
@@ -559,6 +754,20 @@ public sealed partial class KestrelGatewayHost
             if (!CompareVariableValue(spec.Expect, spec.Compare, r.Value, r.Display)) return false;
         }
         return true;
+    }
+
+    /// <summary>变化检测模式：任一可读观测项相对基线发生变化即视为操作已生效。</summary>
+    private static bool AnyValueChanged(List<VariableRead> before, List<VariableRead> after)
+    {
+        for (int i = 0; i < before.Count && i < after.Count; i++)
+        {
+            var b = before[i];
+            var a = after[i];
+            if (!b.Valid || !a.Valid) continue;
+            if (b.Value != a.Value) return true;
+            if (!string.Equals(b.Display, a.Display, StringComparison.Ordinal)) return true;
+        }
+        return false;
     }
 
     private static bool CompareVariableValue(string expect, string compare, double? value, string display)

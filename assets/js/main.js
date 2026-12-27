@@ -335,70 +335,75 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     });
   }
 
-  // --- 人工操作确认弹框（host 推送 ui.confirm；回传 ui.confirm.reply）---
-  // 两种模式：
-  //   manual（默认）：人工点「确定」；超时自动放行（confirmed=true）。
-  //   auto（msg.autoConfirm=true）：不显示「确定」，改由网关轮询变量/内存/寄存器，
-  //       期望值全部满足即自动放行；界面通过 ui.confirm.progress 刷新实测值，
-  //       判定结束后由 ui.confirm.close 关闭。仅保留「取消」供人工中止。
+  // --- 现场采集确认弹框（host 推送 ui.confirm；网关自动判定后推送 ui.confirm.close）---
+  // 弹框只做观测展示：没有「确定 / 取消」按钮，判定完全由网关负责——
+  // 持续读取变量（符号 / 监控列表）、内存（显式地址）与内核寄存器，
+  // 期望值全部满足或检测到数值变化后自动继续；超时按失败结束。
   let hcActive = null;
+
+  const HC_STATUS_LABEL = { OK: "读取正常", MISMATCH: "不符合预期", READ_FAILED: "读取失败", UNRESOLVED: "符号未解析" };
+  const HC_STATUS_STYLE = {
+    OK: "background:#ecfdf5;color:#047857;",
+    MISMATCH: "background:#fef2f2;color:#b91c1c;",
+    READ_FAILED: "background:#fffbeb;color:#b45309;",
+    UNRESOLVED: "background:#f1f5f9;color:#475569;"
+  };
+  const HC_COMPARE_OP = { ne: "!=", gt: ">", lt: "<", ge: ">=", le: "<=", contains: "包含" };
+  const HC_SOURCE_LABEL = { watch: "变量", symbol: "变量", address: "内存", memory: "内存", register: "寄存器" };
+
+  // 单行采集项：名称/地址/类型/来源 + 当前值 + 期望 + 状态
+  function hcVarRowHtml(v) {
+    const st = v.status || (v.valid ? "OK" : "READ_FAILED");
+    const style = HC_STATUS_STYLE[st] || HC_STATUS_STYLE.OK;
+    const op = HC_COMPARE_OP[v.compare] || "";
+    const expectText = v.expect == null || v.expect === "" ? "—" : (op ? op + " " : "") + String(v.expect);
+    const display = v.display == null ? "--" : String(v.display);
+    const sub = [v.address, v.type, HC_SOURCE_LABEL[v.source] || ""].filter(Boolean).join(" · ");
+    return `<tr style="border-top:1px solid #f1f5f9;">
+      <td style="padding:6px 10px;color:#1e293b;word-break:break-all;">${escapeHtml(v.name || "")}${sub ? `<div style="font-size:11px;color:#94a3b8;">${escapeHtml(sub)}</div>` : ""}</td>
+      <td style="padding:6px 10px;color:#0f172a;font-family:Consolas,monospace;">${escapeHtml(display)}</td>
+      <td style="padding:6px 10px;color:#475569;font-family:Consolas,monospace;">${escapeHtml(expectText)}</td>
+      <td style="padding:6px 10px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;white-space:nowrap;${style}">${escapeHtml(HC_STATUS_LABEL[st] || st)}</span></td>
+    </tr>`;
+  }
+
+  function hcStatusText(msg) {
+    const sec = ((msg.elapsedMs || 0) / 1000).toFixed(1);
+    const left = Math.max(0, Math.round(((msg.timeoutMs || 0) - (msg.elapsedMs || 0)) / 1000));
+    if (msg.allMatched) return `已满足全部条件，正在继续（耗时 ${sec}s）。`;
+    const tail = left > 0 ? `，最长再等 ${left}s` : "";
+    return msg.mode === "expect"
+      ? `等待期望值满足…已等待 ${sec}s${tail}`
+      : `等待变量 / 内存 / 寄存器发生变化…已等待 ${sec}s${tail}`;
+  }
 
   function showHumanConfirm(msg) {
     const prev = document.getElementById("hcConfirmRoot");
     if (prev) prev.remove();
     const id = msg.id;
-    const auto = msg.autoConfirm === true;
-    const confirmText = msg.confirmText || "确定";
-    const cancelText = msg.cancelText || "取消";
+    const mode = msg.mode === "expect" ? "expect" : "change";
     const kindLabel = ({ button: "按键操作", card: "刷卡操作", touch: "触摸屏操作", restart: "重启操作" })[msg.kind] || "人工操作";
     const vars = Array.isArray(msg.variables) ? msg.variables.filter((v) => v && typeof v === "object") : [];
-    const statusLabel = { OK: "读取正常", MISMATCH: "不符合预期", READ_FAILED: "读取失败", UNRESOLVED: "符号未解析" };
-    const statusStyle = {
-      OK: "background:#ecfdf5;color:#047857;",
-      MISMATCH: "background:#fef2f2;color:#b91c1c;",
-      READ_FAILED: "background:#fffbeb;color:#b45309;",
-      UNRESOLVED: "background:#f1f5f9;color:#475569;"
-    };
-    const compareOp = { ne: "!=", gt: ">", lt: "<", ge: ">=", le: "<=", contains: "包含" };
     const badCount = vars.filter((v) => v.status && v.status !== "OK").length;
     const varsHtml = vars.length === 0 ? "" : `
             <div id="hcVars" style="margin-top:14px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
               <div style="padding:8px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;display:flex;align-items:center;justify-content:space-between;">
-                <span style="font-size:12px;font-weight:600;color:#334155;">现场变量（实时读取）</span>
-                <span style="font-size:12px;color:${badCount ? "#b45309" : "#047857"};">${badCount ? badCount + " 项未达标" : "全部达标"}</span>
+                <span style="font-size:12px;font-weight:600;color:#334155;">采集项（变量 / 内存 / 寄存器 · 实时读取）</span>
+                <span id="hcBadge" style="font-size:12px;color:${badCount ? "#b45309" : "#047857"};">${badCount ? badCount + " 项异常" : "全部正常"}</span>
               </div>
               <table style="width:100%;border-collapse:collapse;font-size:12px;">
                 <thead>
                   <tr style="background:#f8fafc;color:#64748b;">
-                    <th style="text-align:left;padding:6px 10px;font-weight:500;">变量</th>
+                    <th style="text-align:left;padding:6px 10px;font-weight:500;">采集项</th>
                     <th style="text-align:left;padding:6px 10px;font-weight:500;">当前值</th>
                     <th style="text-align:left;padding:6px 10px;font-weight:500;">期望</th>
                     <th style="text-align:left;padding:6px 10px;font-weight:500;">状态</th>
                   </tr>
                 </thead>
-                <tbody>
-                  ${vars.map((v) => {
-                    const st = v.status || (v.valid ? "OK" : "READ_FAILED");
-                    const style = statusStyle[st] || statusStyle.OK;
-                    const op = compareOp[v.compare] || "";
-                    const expectText = v.expect == null || v.expect === ""
-                      ? "—"
-                      : (op ? op + " " : "") + String(v.expect);
-                    const display = v.display == null ? "--" : String(v.display);
-                    const sub = [v.address, v.type].filter(Boolean).join(" · ");
-                    return `<tr style="border-top:1px solid #f1f5f9;">
-                      <td style="padding:6px 10px;color:#1e293b;word-break:break-all;">${escapeHtml(v.name || "")}${sub ? `<div style="font-size:11px;color:#94a3b8;">${escapeHtml(sub)}</div>` : ""}</td>
-                      <td style="padding:6px 10px;color:#0f172a;font-family:Consolas,monospace;">${escapeHtml(display)}</td>
-                      <td style="padding:6px 10px;color:#475569;font-family:Consolas,monospace;">${escapeHtml(expectText)}</td>
-                      <td style="padding:6px 10px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;white-space:nowrap;${style}">${escapeHtml(statusLabel[st] || st)}</span></td>
-                    </tr>`;
-                  }).join("")}
-                </tbody>
+                <tbody>${vars.map(hcVarRowHtml).join("")}</tbody>
               </table>
-              <div style="padding:8px 12px;font-size:11px;color:#94a3b8;border-top:1px solid #f1f5f9;">${auto ? "网关会持续读取上述变量，全部达到期望值后自动放行。" : `点击「${escapeHtml(confirmText)}」后系统会再次读取变量并校验期望值。`}</div>
+              <div style="padding:8px 12px;font-size:11px;color:#94a3b8;border-top:1px solid #f1f5f9;">${mode === "expect" ? "网关会持续读取上述变量 / 内存 / 寄存器，期望值全部满足后自动继续。" : "网关会持续采集上述变量 / 内存 / 寄存器，检测到任一项变化后自动继续。"}</div>
             </div>`;
-    let done = false;
-    let timer = null;
     const root = document.createElement("div");
     root.id = "hcConfirmRoot";
     root.innerHTML = `
@@ -407,7 +412,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
           <div style="padding:16px 20px;background:#eff6ff;border-bottom:1px solid #dbeafe;display:flex;align-items:center;gap:10px;">
             <span style="width:26px;height:26px;border-radius:50%;background:#2563eb;color:#fff;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;">!</span>
             <div>
-              <div style="font-size:15px;font-weight:600;color:#1e293b;">${auto ? "自动检测中" : "需要人工操作"}</div>
+              <div style="font-size:15px;font-weight:600;color:#1e293b;">自动采集确认中</div>
               <div style="font-size:12px;color:#64748b;">${escapeHtml(kindLabel)}</div>
             </div>
           </div>
@@ -415,79 +420,49 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
             <div style="font-size:14px;font-weight:600;color:#1e293b;margin-bottom:8px;">${escapeHtml(msg.title || kindLabel)}</div>
             <div style="font-size:13px;line-height:1.7;color:#475569;white-space:pre-wrap;">${escapeHtml(msg.message || "")}</div>
             ${varsHtml}
-            ${auto
-              ? `<div id="hcStatus" style="margin-top:14px;padding:10px 12px;background:#f0fdf4;border:1px solid #dcfce7;border-radius:8px;font-size:12px;color:#047857;">系统正在自动检测变量/内存/寄存器，达到期望值后自动继续，无需点击确认。</div>`
-              : `<div style="margin-top:14px;font-size:12px;color:#94a3b8;">完成上述操作后点击「${escapeHtml(confirmText)}」。</div>`}
+            <div id="hcStatus" style="margin-top:14px;padding:10px 12px;background:#f0fdf4;border:1px solid #dcfce7;border-radius:8px;font-size:12px;color:#047857;">${escapeHtml(hcStatusText(msg))}</div>
           </div>
-          <div style="padding:12px 20px;border-top:1px solid #eef2f7;display:flex;justify-content:flex-end;gap:10px;">
-            <button type="button" data-hc="cancel" style="height:34px;padding:0 16px;border:1px solid #cbd5e1;background:#fff;color:#334155;border-radius:8px;cursor:pointer;font-size:13px;">${escapeHtml(cancelText)}</button>
-            ${auto ? "" : `<button type="button" data-hc="ok" style="height:34px;padding:0 16px;border:0;background:#2563eb;color:#fff;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;">${escapeHtml(confirmText)}</button>`}
-          </div>
+          <div style="padding:12px 20px;border-top:1px solid #eef2f7;font-size:12px;color:#94a3b8;">无需任何点击：判定通过后自动继续，超时按失败结束。</div>
         </div>
       </div>`;
     document.body.appendChild(root);
-    hcActive = { id, auto };
-    try { postHost("ui.confirm.shown", { id }); } catch (e) { /* ignore */ }
-    function reply(confirmed) {
-      if (done) return;
-      done = true;
-      if (hcActive && hcActive.id === id) hcActive = null;
-      if (timer) { clearTimeout(timer); timer = null; }
-      try { postHost("ui.confirm.reply", { id, confirmed }); } catch (e) { /* ignore */ }
-      if (root && root.parentNode) root.parentNode.removeChild(root);
-    }
-    const okBtn = root.querySelector('[data-hc="ok"]');
-    if (okBtn) okBtn.addEventListener("click", () => reply(true));
-    root.querySelector('[data-hc="cancel"]').addEventListener("click", () => reply(false));
-    // auto 模式的放行与超时完全由网关轮询决定，前端不再定时自己放行，避免与自动判定冲突
-    if (!auto && msg.timeoutMs) timer = setTimeout(() => reply(true), msg.timeoutMs);
+    hcActive = { id };
   }
 
-  // 自动确认进度：刷新状态条与变量表，不改变弹框结构
+  // 自动确认进度：刷新状态条与采集表，不改变弹框结构
   function updateHumanConfirmProgress(msg) {
-    if (!hcActive || hcActive.id !== msg.id || !hcActive.auto) return;
+    if (!hcActive || hcActive.id !== msg.id) return;
     const vars = Array.isArray(msg.variables) ? msg.variables.filter((v) => v && typeof v === "object") : [];
     const st = document.getElementById("hcStatus");
     if (st) {
-      const sec = ((msg.elapsedMs || 0) / 1000).toFixed(1);
       st.style.background = msg.allMatched ? "#ecfdf5" : "#f0fdf4";
-      st.textContent = msg.allMatched
-        ? `已满足全部期望值，正在继续（耗时 ${sec}s）。`
-        : `自动检测中…（已等待 ${sec}s）达到期望值后自动继续，无需点击确认。`;
+      st.style.color = msg.allMatched ? "#047857" : "#0f766e";
+      st.textContent = hcStatusText(msg);
     }
     const tbody = document.querySelector("#hcVars tbody");
-    if (tbody && vars.length) {
-      const statusLabel = { OK: "读取正常", MISMATCH: "不符合预期", READ_FAILED: "读取失败", UNRESOLVED: "符号未解析" };
-      const statusStyle = {
-        OK: "background:#ecfdf5;color:#047857;",
-        MISMATCH: "background:#fef2f2;color:#b91c1c;",
-        READ_FAILED: "background:#fffbeb;color:#b45309;",
-        UNRESOLVED: "background:#f1f5f9;color:#475569;"
-      };
-      const compareOp = { ne: "!=", gt: ">", lt: "<", ge: ">=", le: "<=", contains: "包含" };
-      tbody.innerHTML = vars.map((v) => {
-        const st2 = v.status || (v.valid ? "OK" : "READ_FAILED");
-        const style = statusStyle[st2] || statusStyle.OK;
-        const op = compareOp[v.compare] || "";
-        const expectText = v.expect == null || v.expect === "" ? "—" : (op ? op + " " : "") + String(v.expect);
-        const display = v.display == null ? "--" : String(v.display);
-        const sub = [v.address, v.type].filter(Boolean).join(" · ");
-        return `<tr style="border-top:1px solid #f1f5f9;">
-          <td style="padding:6px 10px;color:#1e293b;word-break:break-all;">${escapeHtml(v.name || "")}${sub ? `<div style="font-size:11px;color:#94a3b8;">${escapeHtml(sub)}</div>` : ""}</td>
-          <td style="padding:6px 10px;color:#0f172a;font-family:Consolas,monospace;">${escapeHtml(display)}</td>
-          <td style="padding:6px 10px;color:#475569;font-family:Consolas,monospace;">${escapeHtml(expectText)}</td>
-          <td style="padding:6px 10px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;white-space:nowrap;${style}">${escapeHtml(statusLabel[st2] || st2)}</span></td>
-        </tr>`;
-      }).join("");
+    if (tbody && vars.length) tbody.innerHTML = vars.map(hcVarRowHtml).join("");
+    const badge = document.getElementById("hcBadge");
+    if (badge) {
+      const badCount = vars.filter((v) => v.status && v.status !== "OK").length;
+      badge.style.color = badCount ? "#b45309" : "#047857";
+      badge.textContent = badCount ? badCount + " 项异常" : "全部正常";
     }
   }
 
-  // 自动确认结束（通过/超时/取消）——由网关推送关闭
+  // 自动确认结束（通过/超时/取消）——由网关推送关闭，并给出结论提示
   function closeHumanConfirm(msg) {
     if (!hcActive || hcActive.id !== msg.id) return;
     hcActive = null;
     const root = document.getElementById("hcConfirmRoot");
     if (root && root.parentNode) root.parentNode.removeChild(root);
+    const sec = ((msg.elapsedMs || 0) / 1000).toFixed(1);
+    const text = ({
+      "auto-confirmed": `自动确认通过：期望值已满足（${sec}s）`,
+      "auto-changed": `自动确认通过：检测到变量/内存/寄存器变化（${sec}s）`,
+      "auto-timeout": `自动确认超时：判定条件未满足（${sec}s）`,
+      "auto-cancelled": `自动确认已取消（${sec}s）`
+    })[msg.reason] || "自动确认已结束";
+    toast(text);
   }
 
   const api = createApi(API_BASE);
@@ -3707,13 +3682,16 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     else if (e.key === "Escape") { closePopovers(); closeModal(); }
   });
 
-  // 网络终端增量轮询：网络页打开或连接保持时每 500 ms 拉一次
-  setInterval(() => { if (state.netOpen || state.page === "net") pushNetLines(); }, 500);
+  // 网络终端增量轮询：网络页打开或连接保持时每 500 ms 拉一次（界面不可见时跳过，后台不空转）
+  setInterval(() => { if (document.hidden) return; if (state.netOpen || state.page === "net") pushNetLines(); }, 500);
 
   // Live telemetry tick：仅在探针真实连接时按目标内存解码值刷新
   // 轮询周期 = state.readIntervalMs（全局设置 → 读取速率 / 变量波形页下拉，10–5000 ms，默认 120 ms）
   let telemetryTimer = 0;
   function telemetryTick() {
+    // 界面不可见（最小化 / 被完整遮挡）时不拉快照：避免后台持续 8 Hz 的 HTTP + JSON 解析；
+    // 恢复可见时由 visibilitychange 立即补一次，不会出现数据空档
+    if (document.hidden) { scheduleTelemetryTick(); return; }
     document.getElementById("lblClock").textContent = new Date().toTimeString().slice(0, 8);
     if (state.connected) pullWatchSnapshot();
     scheduleTelemetryTick();
@@ -3724,11 +3702,18 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
   }
   scheduleTelemetryTick();
 
-  // 探针状态巡检：拔线后 1 秒内反映为未连接
-  setInterval(syncProbeStatus, 1000);
+  // 探针状态巡检：拔线后 1 秒内反映为未连接（界面不可见时暂停，省掉每秒一次 DLL 状态查询）
+  setInterval(() => { if (document.hidden) return; syncProbeStatus(); }, 1000);
 
   // 串口 / RS485 终端增量拉取（仅在打开状态发起请求）
-  setInterval(pollSerial, 700);
+  setInterval(() => { if (document.hidden) return; pollSerial(); }, 700);
+
+  // 恢复可见时立即补一次状态与快照，避免页面看起来停在旧数据
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    syncProbeStatus();
+    if (state.connected) pullWatchSnapshot();
+  });
 
   // Boot：先加载轻量目录与当前器件族 JSON，再渲染首屏
   await loadCatalog();

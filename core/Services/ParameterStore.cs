@@ -20,7 +20,11 @@ public sealed class ParameterStore
     private readonly Dictionary<string, object?> _values = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ParamMeta> _schema = new(StringComparer.Ordinal);
     private readonly string _draftPath;
+    private readonly object _draftGate = new();
     private Timer? _draftTimer;
+
+    // 复用序列化配置：每次保存草稿都 new JsonSerializerOptions 会重复走反射元数据缓存
+    private static readonly JsonSerializerOptions DraftJsonOptions = new() { WriteIndented = true };
 
     private const int CurrentDraftSchema = 2;
     private const string DraftSchemaKey = "__schemaVersion";
@@ -396,8 +400,15 @@ public sealed class ParameterStore
 
     private void ScheduleDraftSave()
     {
-        _draftTimer?.Dispose();
-        _draftTimer = new Timer(_ => SaveDraftNow(), null, 500, Timeout.Infinite);
+        // 复用一个 Timer、只推迟到期时间：原先每次参数变更都 Dispose + new，
+        // 连续调参（拖动读取速率、改波特率）时会不断创建线程池对象
+        lock (_draftGate)
+        {
+            if (_draftTimer is null)
+                _draftTimer = new Timer(_ => SaveDraftNow(), null, 500, Timeout.Infinite);
+            else
+                _draftTimer.Change(500, Timeout.Infinite);
+        }
     }
 
     private void SaveDraftNow()
@@ -407,7 +418,7 @@ public sealed class ParameterStore
             Dictionary<string, object?> snap;
             lock (_gate) snap = new Dictionary<string, object?>(_values);
             snap[DraftSchemaKey] = CurrentDraftSchema;
-            var json = JsonSerializer.Serialize(snap, new JsonSerializerOptions { WriteIndented = true });
+            var json = JsonSerializer.Serialize(snap, DraftJsonOptions);
             File.WriteAllText(_draftPath, json);
         }
         catch { /* ignore background draft write failures */ }

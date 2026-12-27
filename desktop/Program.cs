@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
 using ArmDebugPro.Core.Gateway;
 using ArmDebugPro.Core.Services;
 
@@ -6,10 +8,32 @@ namespace ArmDebugPro.Desktop;
 
 internal static class Program
 {
+    private const string SingleInstanceMutexName = @"Local\ARMDebugPro.SingleInstance";
+    private const int SwRestore = 9;
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
     [STAThread]
     private static void Main(string[] args)
     {
-        if (args.Any(a => string.Equals(a, "--headless", StringComparison.OrdinalIgnoreCase)))
+        // 单实例保护：两个实例会各自监听端口并互相覆盖 session.json，
+        // 外部脚本可能把请求发到另一个（被遮挡或无窗口的）实例上，表现为「该弹框却看不到」。
+        bool headless = args.Any(a => string.Equals(a, "--headless", StringComparison.OrdinalIgnoreCase));
+        using var instanceLock = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool isFirstInstance);
+        if (!isFirstInstance)
+        {
+            if (headless)
+                Console.WriteLine("[ARMDebugPro] 已有实例在运行，直接复用其网关；本次不再启动新进程。");
+            else
+                ActivateExistingWindow();
+            return;
+        }
+
+        if (headless)
         {
             RunHeadless(args);
             return;
@@ -22,13 +46,15 @@ internal static class Program
         var paramStore = new ParameterStore();
         StartupTrace.Mark("params-loaded");
 
-        // 重服务（J-Link DLL 探测与加载、网关、产物解析器）在后台线程构建：
-        // 窗口先出，界面初始化与网关启动并行，避免冷启动时长时间灰屏。
+        // 重服务（J-Link DLL 探测与加载、网关、产物解析器）在后台线程构建，并就地启动网关：
+        // 端口监听不再等 WebView2 / Chromium 就绪，外部脚本与前端首个请求能更早拿到响应。
         var services = Task.Run(() =>
         {
             StartupTrace.Mark("services-build-start");
             var built = AppServices.Build(paramStore);
             StartupTrace.Mark("services-built");
+            built.Gateway.StartAsync().GetAwaiter().GetResult();
+            StartupTrace.Mark("gateway-started");
             return built;
         });
 
@@ -60,6 +86,24 @@ internal static class Program
         StartupTrace.Mark("process-exit");
         // 兜底：即使仍有非后台线程（如 J-Link 原生线程）未结束也确保进程退出
         Environment.Exit(0);
+    }
+
+    /// <summary>已有 GUI 实例时把它的主窗口带到前台，避免用户在第二个（空的）实例上操作。</summary>
+    private static void ActivateExistingWindow()
+    {
+        try
+        {
+            foreach (var proc in Process.GetProcessesByName("ARMDebugPro"))
+            {
+                if (proc.Id == Environment.ProcessId) continue;
+                var hwnd = proc.MainWindowHandle;
+                if (hwnd == IntPtr.Zero) continue;
+                ShowWindow(hwnd, SwRestore);
+                SetForegroundWindow(hwnd);
+                return;
+            }
+        }
+        catch { /* 激活失败直接退出，不影响已有实例 */ }
     }
 
     /// <summary>

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -16,7 +15,6 @@ internal sealed class MainForm : Form
     private AppServices? _services;
     private bool _webViewSuspended;
     private bool _suspendInFlight;
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingConfirms = new();
 
     private const int WM_GETMINMAXINFO = 0x0024;
     private const int WM_NCCALCSIZE = 0x0083;
@@ -146,9 +144,14 @@ internal sealed class MainForm : Form
         SyncWebViewSuspension();
     }
 
+    // 当前展示中的确认会话（仅 UI 线程写入）：会话进行中不挂起 WebView，
+    // 恢复窗口后补推最后一条事件，避免最小化期间 show/progress 丢失导致「不弹框」。
+    private string? _confirmActiveId;
+    private HumanActionAutoEvent? _confirmLastEvent;
+
     /// <summary>
     /// 最小化时挂起 WebView2 渲染进程（Chromium 会自动释放大部分渲染内存），恢复窗口时再唤醒；
-    /// Kestrel 网关与探针采样留在后台进程，不受影响。
+    /// Kestrel 网关与探针采样留在后台进程，不受影响。确认会话进行中不挂起。
     /// </summary>
     private void SyncWebViewSuspension()
     {
@@ -159,6 +162,8 @@ internal sealed class MainForm : Form
 
         if (WindowState == FormWindowState.Minimized)
         {
+            // 弹框还在展示：挂起会吞掉后续 progress/close，用户看到的将是一个「卡住」的框
+            if (_confirmActiveId is not null) return;
             if (_suspendInFlight || _webViewSuspended || core.IsSuspended) return;
             // TrySuspendAsync 要求 CoreWebView2Controller.IsVisible=false；WinForms 仅最小化父窗体时
             // 不会自动更新控制器可见性，故先隐藏控件，再挂起渲染进程。
@@ -174,7 +179,23 @@ internal sealed class MainForm : Form
             if (!_webView.Visible) _webView.Visible = true;
             StartupTrace.Mark("webview-resume");
             try { core.Resume(); } catch { /* 忽略已恢复/正在销毁的竞态 */ }
+            // 挂起期间推来的事件不会重放：恢复后补推最后一次，保证弹框/进度能补上
+            var pending = _confirmLastEvent;
+            if (pending is not null) ReplayConfirmEvent(pending);
         }
+    }
+
+    /// <summary>窗口恢复后补推最后一条确认事件（挂起期间的消息会被丢弃）。</summary>
+    private async void ReplayConfirmEvent(HumanActionAutoEvent ev)
+    {
+        try
+        {
+            await Task.Delay(300);
+            if (IsDisposed || _webView is null || _webView.IsDisposed) return;
+            if (_webView.IsHandleCreated && _webView.InvokeRequired) _webView.BeginInvoke(() => SendConfirmEvent(ev));
+            else SendConfirmEvent(ev);
+        }
+        catch { /* 补推失败不影响网关侧判定，下一次 progress 仍会刷新 */ }
     }
 
     private async Task SuspendWebViewAsync(CoreWebView2 core)
@@ -249,17 +270,6 @@ internal sealed class MainForm : Form
             _regionWidth = width;
             _regionHeight = height;
         }
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        // 窗口关闭时释放所有等待人工确认的请求，避免后台确认接口一直阻塞到超时
-        foreach (var key in _pendingConfirms.Keys)
-        {
-            if (_pendingConfirms.TryRemove(key, out var tcs))
-                tcs.TrySetResult(false);
-        }
-        base.OnFormClosing(e);
     }
 
     protected override void WndProc(ref Message m)
@@ -358,12 +368,10 @@ internal sealed class MainForm : Form
             _webView.CoreWebView2.NavigationCompleted += (_, _) => StartupTrace.Mark("navigation-completed");
             _webView.CoreWebView2.WebMessageReceived += HandleWebMessage;
 
-            // 网关通常在这之前已就绪（后台线程与 Chromium 启动并行），此处等待成本接近于零
+            // 网关在后台构建任务里已启动（端口监听与 Chromium 启动并行），此处只等构建完成
             _services = await _servicesTask;
-            _services.Gateway.HumanActionConfirmer = ConfirmHumanActionAsync;
+            // 确认弹框只做采集展示，判定完全由网关按变量/内存/寄存器自动完成，界面无需回传任何点击
             _services.Gateway.HumanActionAutoUi = PushAutoConfirmUi;
-            await _services.Gateway.StartAsync();
-            StartupTrace.Mark("gateway-started");
 
             _webView.Source = new Uri($"{KestrelGatewayHost.LocalUiOrigin}/index.html?port={_services.Gateway.Port}");
             StartupTrace.Mark("navigation-requested");
@@ -422,29 +430,6 @@ internal sealed class MainForm : Form
                     PostReply(reqId, new { path = selected });
                     break;
                 }
-                case "ui.confirm.reply":
-                {
-                    var cid = doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
-                    bool confirmed = doc.RootElement.TryGetProperty("confirmed", out var cf) && cf.GetBoolean();
-                    if (string.IsNullOrEmpty(cid)) break;
-                    if (_pendingConfirms.TryRemove(cid, out var tcs))
-                    {
-                        tcs.TrySetResult(confirmed);
-                    }
-                    else if (!confirmed)
-                    {
-                        // 自动确认模式没有等待中的 TCS：人工点「取消」时转发为网关侧中止
-                        _ = CancelAutoConfirmAsync(cid);
-                    }
-                    break;
-                }
-                case "ui.confirm.shown":
-                {
-                    var sid = doc.RootElement.TryGetProperty("id", out var sEl) ? sEl.GetString() : null;
-                    if (!string.IsNullOrEmpty(sid) && _pendingConfirms.ContainsKey(sid))
-                        _services?.Gateway.LogAudit("UI", "INFO", "人工确认框已在界面弹出（等待人工操作）。");
-                    break;
-                }
             }
         }
         catch { /* ignore malformed web messages */ }
@@ -457,100 +442,71 @@ internal sealed class MainForm : Form
         _webView.CoreWebView2?.PostWebMessageAsJson(json);
     }
 
-    /// <summary>网关「人工操作确认」回调：把确认框推到 WebView2 界面并等待人工点按；超时自动放行。</summary>
-    private Task<HumanActionConfirmResult> ConfirmHumanActionAsync(HumanActionConfirmRequest req)
-    {
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var id = "cf-" + Guid.NewGuid().ToString("N");
-        _pendingConfirms[id] = tcs;
-
-        void Push()
-        {
-            try
-            {
-                var json = JsonSerializer.Serialize(new
-                {
-                    type = "ui.confirm",
-                    id,
-                    kind = req.Kind,
-                    title = req.Title,
-                    message = req.Message,
-                    confirmText = req.ConfirmText ?? "确定",
-                    cancelText = req.CancelText ?? "取消",
-                    timeoutMs = req.TimeoutMs,
-                    variables = (req.Variables ?? Array.Empty<HumanActionVariableSnapshot>()).Select(v => new
-                    {
-                        name = v.Name,
-                        address = v.Address,
-                        type = v.Type,
-                        expect = v.Expect,
-                        compare = v.Compare,
-                        display = v.Display,
-                        value = v.Value,
-                        valid = v.Valid,
-                        status = v.Status,
-                        error = v.Error,
-                        source = v.Source
-                    }).ToArray()
-                });
-                _webView.CoreWebView2?.PostWebMessageAsJson(json);
-            }
-            catch { /* 界面不可用时按超时放行 */ }
-        }
-
-        if (_webView.IsHandleCreated && _webView.InvokeRequired) _webView.BeginInvoke(Push);
-        else Push();
-
-        return AwaitHumanConfirmAsync(id, tcs, req.TimeoutMs);
-    }
-
     /// <summary>
-    /// 自动确认模式的界面驱动：显示提示框、每轮刷新实测值、结束后关闭。全程不等人工点击，
-    /// 判定由网关侧按变量/内存/寄存器的期望值完成，因此界面卡顿也不影响自动化流程。
+    /// 自动确认模式的界面驱动：显示采集框、每轮刷新变量/内存/寄存器实测值、判定结束后关闭。
+    /// 全程不等人工点击（弹框已无按钮），因此界面卡顿也不影响自动化流程。
     /// </summary>
     private void PushAutoConfirmUi(HumanActionAutoEvent ev)
     {
-        void Push()
+        if (_webView.IsHandleCreated && _webView.InvokeRequired)
+            _webView.BeginInvoke(() => SendConfirmEvent(ev));
+        else
+            SendConfirmEvent(ev);
+    }
+
+    /// <summary>
+    /// 在 UI 线程把确认事件推给页面，并记录当前活动会话（恢复窗口后用于补推）。
+    /// </summary>
+    private void SendConfirmEvent(HumanActionAutoEvent ev)
+    {
+        if (ev.Phase == "close")
         {
-            try
-            {
-                string json;
-                if (ev.Phase == "close")
-                {
-                    json = JsonSerializer.Serialize(new
-                    {
-                        type = "ui.confirm.close",
-                        id = ev.Id,
-                        reason = ev.Reason,
-                        allMatched = ev.AllMatched,
-                        elapsedMs = ev.ElapsedMs
-                    });
-                }
-                else
-                {
-                    json = JsonSerializer.Serialize(new
-                    {
-                        type = ev.Phase == "show" ? "ui.confirm" : "ui.confirm.progress",
-                        id = ev.Id,
-                        autoConfirm = true,
-                        kind = ev.Request.Kind,
-                        title = ev.Request.Title,
-                        message = ev.Request.Message,
-                        confirmText = ev.Request.ConfirmText ?? "确定",
-                        cancelText = ev.Request.CancelText ?? "取消",
-                        timeoutMs = ev.Request.TimeoutMs,
-                        allMatched = ev.AllMatched,
-                        elapsedMs = ev.ElapsedMs,
-                        variables = MapConfirmVariables(ev.Variables)
-                    });
-                }
-                _webView.CoreWebView2?.PostWebMessageAsJson(json);
-            }
-            catch { /* 界面不可用时忽略：网关侧仍按期望值判定 */ }
+            _confirmActiveId = null;
+            _confirmLastEvent = null;
+        }
+        else
+        {
+            _confirmActiveId = ev.Id;
+            _confirmLastEvent = ev;
         }
 
-        if (_webView.IsHandleCreated && _webView.InvokeRequired) _webView.BeginInvoke(Push);
-        else Push();
+        try
+        {
+            string json;
+            if (ev.Phase == "close")
+            {
+                json = JsonSerializer.Serialize(new
+                {
+                    type = "ui.confirm.close",
+                    id = ev.Id,
+                    reason = ev.Reason,
+                    allMatched = ev.AllMatched,
+                    elapsedMs = ev.ElapsedMs
+                });
+            }
+            else
+            {
+                json = JsonSerializer.Serialize(new
+                {
+                    type = ev.Phase == "show" ? "ui.confirm" : "ui.confirm.progress",
+                    id = ev.Id,
+                    mode = ev.Request.Mode,
+                    kind = ev.Request.Kind,
+                    title = ev.Request.Title,
+                    message = ev.Request.Message,
+                    timeoutMs = ev.Request.TimeoutMs,
+                    allMatched = ev.AllMatched,
+                    elapsedMs = ev.ElapsedMs,
+                    variables = MapConfirmVariables(ev.Variables)
+                });
+            }
+            _webView.CoreWebView2?.PostWebMessageAsJson(json);
+        }
+        catch (Exception ex)
+        {
+            // 推送失败不能静默：否则界面看不到弹框却查不到原因（网关侧仍会正常判定）
+            try { _services?.Gateway.LogAudit("UI", "WARN", "确认弹框推送失败：" + ex.Message); } catch { }
+        }
     }
 
     /// <summary>把网关侧的变量快照投影成界面字段（含期望值、比较方式与实测状态）。</summary>
@@ -570,47 +526,11 @@ internal sealed class MainForm : Form
             source = v.Source
         }).ToArray();
 
-    /// <summary>把界面上的「取消」转发为网关侧的自动确认中止。</summary>
-    private async Task CancelAutoConfirmAsync(string id)
-    {
-        try
-        {
-            if (_services is null) return;
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-            http.DefaultRequestHeaders.TryAddWithoutValidation("X-ArmDebug-LocalUI", "1");
-            using var _ = await http.PostAsync(
-                $"{KestrelGatewayHost.LocalUiOrigin}/api/v1/ui/confirm-cancel?id={Uri.EscapeDataString(id)}", null);
-        }
-        catch { /* 取消失败不影响界面已经关闭 */ }
-    }
-
-    private async Task<HumanActionConfirmResult> AwaitHumanConfirmAsync(
-        string id, TaskCompletionSource<bool> tcs, int timeoutMs)
-    {
-        var timeout = Task.Delay(Math.Max(1000, timeoutMs));
-        var done = await Task.WhenAny(tcs.Task, timeout);
-        if (done == timeout)
-        {
-            _pendingConfirms.TryRemove(id, out _);
-            return new HumanActionConfirmResult(true, true, "timeout");
-        }
-        var confirmed = await tcs.Task;
-        return new HumanActionConfirmResult(confirmed, false, confirmed ? "confirmed" : "cancelled");
-    }
-
     protected override void Dispose(bool disposing)
     {
         // 注意：后台服务（探针/网关）的释放不在这里同步执行。
         // 界面线程上同步等待 Kestrel 停止会与 WebView2 持有的长连接相互等待导致进程退不掉，
         // 统一由 Program.Main 在消息循环退出后释放窗体、再在后台线程有界等待释放服务。
-        if (disposing)
-        {
-            foreach (var key in _pendingConfirms.Keys)
-            {
-                if (_pendingConfirms.TryRemove(key, out var tcs))
-                    tcs.TrySetResult(false);
-            }
-        }
         base.Dispose(disposing);
     }
 }
