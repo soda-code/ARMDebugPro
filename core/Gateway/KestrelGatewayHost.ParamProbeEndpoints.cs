@@ -81,8 +81,8 @@ public sealed partial class KestrelGatewayHost
             connected = _arbiter.Backend.State.ToString().StartsWith("Connected", StringComparison.Ordinal),
             dllVersion = _arbiter.Backend.LoadedDllVersion,
             dllPath = _arbiter.Backend.LoadedDllPath,
-            device = _params.Get("probe.device", "STM32H7R7L8"),
-            deviceFamily = _params.Get("probe.deviceFamily", "stm32h7"),
+            device = _params.Get("probe.device", "STM32F103C8"),
+            deviceFamily = _params.Get("probe.deviceFamily", "stm32f1"),
             cores = _arbiter.Backend.GetCoreStatuses(),
             swdLoadPct = _arbiter.Backend.SwdLoadPct,
             watchHz = _arbiter.Backend.MeasuredWatchHz,
@@ -132,7 +132,7 @@ public sealed partial class KestrelGatewayHost
                 if (body.TryGetProperty("resetUnderConnect", out var r)) resetUnder = r.GetBoolean();
             }
             var (ok, msg) = _arbiter.Backend.Connect(
-                _params.Get("probe.device", "STM32H7R7L8"),
+                _params.Get("probe.device", "STM32F103C8"),
                 _params.Get("probe.interface", "SWD"),
                 _params.Get("probe.speedKhz", 4000),
                 resetUnder);
@@ -177,7 +177,7 @@ public sealed partial class KestrelGatewayHost
 
             return Ok(new
             {
-                device = _params.Get("probe.device", "STM32H7R7L8"),
+                device = _params.Get("probe.device", "STM32F103C8"),
                 state = _arbiter.Backend.State.ToString(),
                 count = regs.Count,
                 registers = regs.Select(r => new

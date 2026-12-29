@@ -12,8 +12,8 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     connected: false,
     coreRunning: false,
     probeState: "Disconnected",
-    device: "STM32H7R7L8",
-    family: "stm32h7",
+    device: "STM32F103C8",
+    family: "stm32f1",
     iface: "SWD",
     speedKhz: 4000,
     resetMode: "Normal",
@@ -23,7 +23,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
     securityMode: "ReadOnly",
     elfPath: "build/motor_foc.elf",
     mapPath: "build/motor_foc.map",
-    svdPath: "STM32H743.svd",
+    svdPath: "STM32F103.svd",
     symbolPriority: "Auto",
     coalesceGapBytes: 64,
     // RTT
@@ -707,7 +707,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
           const name = btn.dataset.delDev;
           customDevices = customDevices.filter(d => d.device !== name);
           persistCustomDevices(customDevices);
-          if (selDevice === name) selDevice = (getCatalog()[0] && getCatalog()[0].device) || "STM32H7R7L8";
+          if (selDevice === name) selDevice = (getCatalog()[0] && getCatalog()[0].device) || "STM32F103C8";
           toast(`已删除自定义型号: ${name}`);
           renderDlg();
         };
@@ -728,7 +728,7 @@ import { loadCatalog, getCatalog, resolveDeviceProfile } from "./deviceData.js";
                 <span class="form-label">厂商</span>
                 <input class="input" id="fVendor" value="${escapeHtml(form.vendor)}" placeholder="如 STMicroelectronics / Custom" />
                 <span class="form-label">型号 *</span>
-                <input class="input mono" id="fDevice" value="${escapeHtml(form.device)}" placeholder="如 STM32H7R7VIT6" />
+                <input class="input mono" id="fDevice" value="${escapeHtml(form.device)}" placeholder="如 STM32F103C8" />
                 <span class="form-label">内核</span>
                 <select class="ctl" id="fCore">${cores.map(c => `<option ${form.core === c ? "selected" : ""}>${c}</option>`).join("")}</select>
                 <span class="form-label">Flash 容量</span>

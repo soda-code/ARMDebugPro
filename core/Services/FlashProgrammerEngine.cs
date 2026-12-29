@@ -21,7 +21,7 @@ public sealed class FlashProgrammerEngine
 
     public object GetAlgorithmsInfo() => new
     {
-        device = _params.Get("probe.device", "STM32H7R7L8"),
+        device = _params.Get("probe.device", "STM32F103C8"),
         // 片内 Flash 区间只来自已加载的片内算法（DeviceType=1），没有算法时返回 null，不写死容量
         internalFlash = InternalFlashRegion(),
         validSramBounds = new { start = "0x20000000", sizeBytes = 512 * 1024 },

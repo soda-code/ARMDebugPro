@@ -23,7 +23,7 @@ export async function loadCatalog() {
 export function getCatalog() { return _catalog; }
 
 export async function loadFamily(familyId) {
-  const id = familyId || "stm32h7";
+  const id = familyId || "stm32f1";
   if (_currentFamilyId === id && _currentFamilyPromise) return _currentFamilyPromise;
 
   const p = fetch(familyUrl(id)).then(r => {
@@ -67,7 +67,7 @@ export function resolveFamily(deviceName) {
   for (const r of SVD_FAMILY_RULES) {
     if (r.re.test(name)) return r.family;
   }
-  return "stm32h7";
+  return "stm32f1";
 }
 
 // ===== STM32H7R/H7S 权威外设地址表（RM0477 Rev 7 Table 7 + CMSIS stm32h7r7xx.h）=====
@@ -218,14 +218,14 @@ export async function resolveDeviceProfile(deviceName, extraDevices) {
       else if (/M4/.test(core)) { family = "stm32f4"; matched = true; }
     }
   }
-  if (!family) family = "stm32h7";
+  if (!family) family = "stm32f1";
   let fam;
   try {
     fam = await loadFamily(family);
   } catch (e) {
-    family = "stm32h7";
+    family = "stm32f1";
     matched = false;
-    fam = await loadFamily("stm32h7");
+    fam = await loadFamily("stm32f1");
   }
   const isH7RS = family === "stm32h7" && /^STM32H7[RS]/i.test(name);
   const peripherals = isH7RS ? buildH7rsPeripherals(fam.peripherals) : fam.peripherals;

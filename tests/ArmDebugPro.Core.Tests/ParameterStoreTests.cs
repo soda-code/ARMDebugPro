@@ -37,6 +37,44 @@ public sealed class ParameterStoreTests
     }
 
     [Fact]
+    public void Defaults_UseStm32F103DeviceAndFamily()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "armdebugpro-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new ParameterStore(dir);
+            Assert.Equal("STM32F103C8", store.Get("probe.device", ""));
+            Assert.Equal("stm32f1", store.Get("probe.deviceFamily", ""));
+            Assert.Equal("STM32F103.svd", store.Get("symbols.svdPath", ""));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* ignore cleanup errors */ }
+        }
+    }
+
+    [Fact]
+    public void RestoredDraft_ReDerivesDeviceFamilyFromDevice()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "armdebugpro-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "last-session.armproj"), """
+                { "probe.device": "STM32H7R7L8", "probe.deviceFamily": "stm32f1" }
+                """);
+            var store = new ParameterStore(dir);
+            Assert.Equal("STM32H7R7L8", store.Get("probe.device", ""));
+            Assert.Equal("stm32h7", store.Get("probe.deviceFamily", ""));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* ignore cleanup errors */ }
+        }
+    }
+
+    [Fact]
     public void Defaults_UseLowMemoryBufferConfiguration()
     {
         var dir = Path.Combine(Path.GetTempPath(), "armdebugpro-tests", Guid.NewGuid().ToString("N"));

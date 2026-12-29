@@ -208,7 +208,7 @@
 彻底取消原有的左外设树、中寄存器表、右位域修改器多栏/双栏卡片，改为单卡片两级视图切换：
 
 **外设与寄存器表由当前目标芯片或外置 `.svd` 文件决定**：
-* **内建器件族解析（按当前芯片型号）**：页面创建与每次切换芯片时，由 `resolveDeviceProfile(probe.device)` 解析出 `{ family, svd, peripherals, matched }`，从内置族模板实例化外设清单（名称、基地址、时钟门控态、寄存器序列与 SVD 位域枚举）。器件族覆盖 `stm32h7` / `stm32h5` / `stm32g4` / `stm32f0(F0·G0·L0)` / `stm32f4(F4·F7·L4)` / `stm32f1` / `gd32` / `nrf` / `lpc` / `kinetis` / `imxrt` / `sam` / `ti` / `renesas` / `infineon` / `silabs`；解析顺序为「型号正则 → 选型库内核兜底（M0+ → F0 命名体系）→ 回退 H7 模板」，`matched=false` 时页脚显式提示可导入厂商 `.svd`。
+* **内建器件族解析（按当前芯片型号）**：页面创建与每次切换芯片时，由 `resolveDeviceProfile(probe.device)` 解析出 `{ family, svd, peripherals, matched }`，从内置族模板实例化外设清单（名称、基地址、时钟门控态、寄存器序列与 SVD 位域枚举）。器件族覆盖 `stm32h7` / `stm32h5` / `stm32g4` / `stm32f0(F0·G0·L0)` / `stm32f4(F4·F7·L4)` / `stm32f1` / `gd32` / `nrf` / `lpc` / `kinetis` / `imxrt` / `sam` / `ti` / `renesas` / `infineon` / `silabs`；解析顺序为「型号正则 → 选型库内核兜底（M0+ → F0 命名体系）→ 回退 F1 模板」，`matched=false` 时页脚显式提示可导入厂商 `.svd`。
 * **换芯片即换寄存器表**：切换目标芯片会重建 `peripherals`、重置选中项与折叠态，并同步「外设寄存」页脚（`SVD · 器件族 · 器件 · 外设数/寄存器数`）、`Ctrl+K` 硬件寄存器检索索引与寄存器下拉；不同芯片族命名互不串味（如 `STM32L051K8` 搜不到 `CRL`/`DMAMUX1`，`STM32G431CB` 才有 `DMAMUX1`/`DMA1.CSELR`）。
 * **外部 `.svd` 动态解析与缓存管线 (`SvdDynamicLoader`)**：当 `symbols.svdPath` 指向本地真实 CMSIS-SVD `.svd` XML 文件时，`ARMDebugPro.Core` 自动解析其 `<peripheral>`、`<register>`、`<field>` 与 `<enumeratedValues>` 节点，编译为轻量二进制/JSON 索引缓存（按文件 SHA-256 存入 `%LOCALAPPDATA%\ARMDebugPro\svd-cache\`），**无缝覆盖内置器件族模板**，彻底支持冷门芯片与封装级精确差异。
 * **重建流水线**：切换芯片或加载新 `.svd` 后执行固定流水线：外设表原地重建 → 选中外设/寄存器、基准快照、对比模式归零 → 若本页正打开则整页重建（`reloadPage('svd')`）→ 全局设置页「当前外设」枚举值同步更新；后台仿真读数按寄存器名（`CNT/TC/COUNT/TAR`、`SR/INTF/IF/RIS`）自适应跳变，不依赖 STM32 专有命名。

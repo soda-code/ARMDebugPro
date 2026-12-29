@@ -69,8 +69,8 @@ public sealed class ParameterStore
         // probe.*
         Register(new("probe.projectPath", "string", "STM32H743_Motor.armproj"));
         Register(new("probe.vendor", "string", "STMicroelectronics"));
-        Register(new("probe.device", "string", "STM32H7R7L8"));
-        Register(new("probe.deviceFamily", "string", "stm32h7", ReadOnly: true));
+        Register(new("probe.device", "string", "STM32F103C8"));
+        Register(new("probe.deviceFamily", "string", "stm32f1", ReadOnly: true));
         Register(new("probe.coreIndex", "int", 0, Min: 0, Max: 3));
         Register(new("probe.ampSyncHalt", "bool", false));
         Register(new("probe.serialNumber", "string", "601012345"));
@@ -93,7 +93,7 @@ public sealed class ParameterStore
         Register(new("symbols.mapPath", "string", "build/motor_foc.map"));
         Register(new("symbols.core1ElfPath", "string", ""));
         Register(new("symbols.core1MapPath", "string", ""));
-        Register(new("symbols.svdPath", "string", "STM32H743.svd"));
+        Register(new("symbols.svdPath", "string", "STM32F103.svd"));
         Register(new("symbols.svdSourceMode", "string", "BuiltinFamily", ReadOnly: true, AllowedValues: new[] { "ExternalXml", "BuiltinFamily" }));
         Register(new("symbols.symbolSourcePriority", "string", "Auto", AllowedValues: new[] { "Auto", "ElfFirst", "MapFirst", "Merge" }));
         Register(new("symbols.dwarfParseMode", "string", "FullDwarf", AllowedValues: new[] { "FullDwarf", "SymtabOnly" }));
@@ -395,7 +395,7 @@ public sealed class ParameterStore
         if (d.StartsWith("R7FA")) return "renesas";
         if (d.StartsWith("XMC") || d.StartsWith("CY8C")) return "infineon";
         if (d.StartsWith("EF")) return "silabs";
-        return "stm32h7";
+        return "stm32f1";
     }
 
     private void ScheduleDraftSave()
@@ -453,6 +453,10 @@ public sealed class ParameterStore
                     }
                 }
             }
+            // probe.deviceFamily 为只读派生参数，草稿里不会恢复；按恢复后的器件重新派生，
+            // 避免默认族变更或用户曾切换器件时 status.deviceFamily 与实际器件不一致。
+            if (_values.TryGetValue("probe.device", out var devObj) && devObj is string devName && !string.IsNullOrWhiteSpace(devName))
+                _values["probe.deviceFamily"] = DeriveDeviceFamily(devName);
         }
         catch { /* fallback to clean defaults */ }
     }
